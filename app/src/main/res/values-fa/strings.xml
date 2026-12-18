@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FlowConnect</string>
+    <string name="powered_by">Powered By MMDQb</string>
+    <string name="telegram_handle">@MMDQb</string>
+
+    <!-- Navigation & Titles -->
+    <string name="nav_home">خانه</string>
+    <string name="nav_servers">سرورها</string>
+    <string name="nav_settings">تنظیمات</string>
+
+    <!-- Connection States -->
+    <string name="state_disconnected">برای اتصال لمس کنید</string>
+    <string name="state_connecting">در حال اتصال…</string>
+    <string name="state_connected">متصل</string>
+    <string name="state_optimizing">در حال بهینه‌سازی مسیر…</string>
+    <string name="state_updating_sub">در حال دریافت سرورهای جدید…</string>
+    <string name="state_disconnecting">در حال قطع اتصال…</string>
+
+    <!-- Switch Modes -->
+    <string name="mode_auto_fastest">هوشمند</string>
+    <string name="mode_auto_fastest_desc">همیشه سریع‌ترین سرور سالم را انتخاب می‌کند</string>
+    <string name="mode_failover_only">پایدار</string>
+    <string name="mode_failover_only_desc">فقط هنگام قطعی یا ریست سرور جابه‌جا می‌شود</string>
+    <string name="mode_manual_lock">قفل</string>
+    <string name="mode_manual_lock_desc">روی سرور انتخابی ثابت می‌ماند (مناسب بازی و ترید)</string>
+
+    <!-- Diagnostics -->
+    <string name="diag_no_internet">اینترنت سیم‌کارت یا وای‌فای گوشی قطع است</string>
+    <string name="diag_sub_expired">حجم یا زمان اشتراک به پایان رسیده است</string>
+    <string name="diag_sub_refreshing">ریست سرور تشخیص داده شد — در حال آپدیت مستقیم اشتراک…</string>
+    <string name="diag_no_servers">برای شروع یک لینک اشتراک اضافه کنید</string>
+
+    <!-- Subscription Card & Dialogs -->
+    <string name="sub_add_title">افزودن اشتراک</string>
+    <string name="sub_name_hint">نام پروفایل (اختیاری)</string>
+    <string name="sub_url_hint">لینک سابسکریپشن یا کانفیگ</string>
+    <string name="sub_backup_urls_hint">لینک‌های پشتیبان (هر خط یک لینک - اختیاری)</string>
+    <string name="sub_paste_clipboard">جای‌گذاری</string>
+    <string name="sub_save_and_update">ذخیره و همگام‌سازی</string>
+    <string name="sub_update_now">آپدیت فوری</string>
+    <string name="sub_remaining_data">%1$s باقی‌مانده</string>
+    <string name="sub_remaining_days">%1$d روز باقی‌مانده</string>
+    <string name="sub_unlimited">نامحدود</string>
+    <string name="sub_last_updated">بروزرسانی: %1$s</string>
+    <string name="sub_manage">مدیریت اشتراک‌ها</string>
+    <string name="sub_delete">حذف</string>
+
+    <!-- Server Sheet -->
+    <string name="servers_title">لیست سرورها</string>
+    <string name="servers_test_all">تست پینگ</string>
+    <string name="servers_auto_best">خودکار (سریع‌ترین)</string>
+    <string name="servers_empty">هنوز سروری اضافه نشده است</string>
+    <string name="servers_ping_ms">%1$d میلی‌ثانیه</string>
+    <string name="servers_ping_timeout">عدم پاسخ</string>
+
+    <!-- Settings (Standard) -->
+    <string name="settings_general">تنظیمات عمومی</string>
+    <string name="settings_iran_direct">عبور مستقیم سایت‌های ایران</string>
+    <string name="settings_iran_direct_desc">باز شدن اپ‌های بانکی و سایت‌های داخلی بدون نیاز به قطع VPN</string>
+    <string name="settings_split_tunnel">انتخاب اپلیکیشن‌ها (Split Tunneling)</string>
+    <string name="settings_split_tunnel_desc">تعیین کنید کدام برنامه‌ها از VPN عبور کنند یا مستقیم باشند</string>
+    <string name="settings_auto_update">آپدیت هوشمند ضدقطعی</string>
+    <string name="settings_auto_update_desc">بروزرسانی مستقیم خارج از تونل و زمان‌بندی دقیق ریست روزانه</string>
+    <string name="settings_daily_reset_time">ساعت ریست روزانه ساب</string>
+    <string name="settings_language">زبان برنامه</string>
+    <string name="settings_theme">پوسته ظاهری</string>
+    <string name="settings_theme_system">مطابق سیستم</string>
+    <string name="settings_theme_dark">تاریک</string>
+    <string name="settings_theme_light">روشن</string>
+
+    <!-- Settings (Pro Mode) -->
+    <string name="settings_pro_mode">حالت حرفه‌ای (Pro Mode)</string>
+    <string name="settings_pro_mode_desc">باز کردن ابزارهای Fragment، اشتراک LAN، FakeDNS و لاگ زنده</string>
+    <string name="settings_fragment">رفع اختلال نت (Fragment)</string>
+    <string name="settings_fragment_desc">تکه‌تکه کردن دست‌دادن TLS برای عبور از اختلالات شدید شبکه</string>
+    <string name="settings_allow_lan">اشتراک‌گذاری VPN روی هات‌اسپات / LAN</string>
+    <string name="settings_allow_lan_desc">دسترسی دستگاه‌های دیگر به پراکسی لوکال روی شبکه محلی</string>
+    <string name="settings_fakedns">استفاده از FakeDNS</string>
+    <string name="settings_mux">چندمسیره‌سازی (Mux)</string>
+    <string name="settings_bypass_lan">عبور مستقیم شبکه محلی (LAN)</string>
+    <string name="settings_view_logs">مشاهده لاگ زنده هسته</string>
+
+    <!-- Permissions & Battery -->
+    <string name="perm_battery_title">تضمین آپدیت خودکار صبحگاهی</string>
+    <string name="perm_battery_desc">برای اینکه ریست روزانه ساب بدون تاخیر آپدیت شود، محدودیت باتری را غیرفعال کنید.</string>
+    <string name="perm_enable">فعال‌سازی</string>
+    <string name="perm_later">بعداً</string>
+
+    <!-- Notification & Actions -->
+    <string name="notif_channel_vpn">وضعیت اتصال VPN</string>
+    <string name="notif_channel_updates">بروزرسانی اشتراک‌ها</string>
+    <string name="notif_action_disconnect">قطع اتصال</string>
+    <string name="notif_action_next_server">سرور بعدی</string>
+    <string name="about_section">درباره برنامه</string>
+    <string name="about_telegram">تلگرام</string>
+    <string name="action_cancel">انصراف</string>
+    <string name="action_save">ذخیره</string>
+    <string name="action_copy">کپی</string>
+    <string name="action_clear">پاک‌سازی</string>
+</resources>

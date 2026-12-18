@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FlowConnect</string>
+    <string name="powered_by">Powered By MMDQb</string>
+    <string name="telegram_handle">@MMDQb</string>
+
+    <!-- Navigation & Titles -->
+    <string name="nav_home">Home</string>
+    <string name="nav_servers">Servers</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Connection States -->
+    <string name="state_disconnected">Tap to Connect</string>
+    <string name="state_connecting">Connecting…</string>
+    <string name="state_connected">Connected</string>
+    <string name="state_optimizing">Optimizing route…</string>
+    <string name="state_updating_sub">Refreshing subscription…</string>
+    <string name="state_disconnecting">Disconnecting…</string>
+
+    <!-- Switch Modes -->
+    <string name="mode_auto_fastest">Smart</string>
+    <string name="mode_auto_fastest_desc">Always picks the fastest healthy server</string>
+    <string name="mode_failover_only">Stable</string>
+    <string name="mode_failover_only_desc">Switches only if current server drops or resets</string>
+    <string name="mode_manual_lock">Locked</string>
+    <string name="mode_manual_lock_desc">Stays on selected server (best for gaming/trading)</string>
+
+    <!-- Diagnostics -->
+    <string name="diag_no_internet">Device internet (Wi-Fi / Mobile) is offline</string>
+    <string name="diag_sub_expired">Subscription expired or traffic limit reached</string>
+    <string name="diag_sub_refreshing">Tunnel reset detected — fetching fresh servers directly…</string>
+    <string name="diag_no_servers">Add a subscription link to get started</string>
+
+    <!-- Subscription Card & Dialogs -->
+    <string name="sub_add_title">Add Subscription</string>
+    <string name="sub_name_hint">Profile name (optional)</string>
+    <string name="sub_url_hint">Subscription URL or config link</string>
+    <string name="sub_backup_urls_hint">Backup mirror URLs (one per line, optional)</string>
+    <string name="sub_paste_clipboard">Paste</string>
+    <string name="sub_save_and_update">Save &amp; Sync</string>
+    <string name="sub_update_now">Sync Now</string>
+    <string name="sub_remaining_data">%1$s remaining</string>
+    <string name="sub_remaining_days">%1$d days left</string>
+    <string name="sub_unlimited">Unlimited</string>
+    <string name="sub_last_updated">Updated %1$s</string>
+    <string name="sub_manage">Manage Subscriptions</string>
+    <string name="sub_delete">Delete</string>
+
+    <!-- Server Sheet -->
+    <string name="servers_title">Servers</string>
+    <string name="servers_test_all">Test Ping</string>
+    <string name="servers_auto_best">Auto (Fastest)</string>
+    <string name="servers_empty">No servers available yet</string>
+    <string name="servers_ping_ms">%1$d ms</string>
+    <string name="servers_ping_timeout">Timeout</string>
+
+    <!-- Settings (Standard) -->
+    <string name="settings_general">General</string>
+    <string name="settings_iran_direct">Direct Domestic Traffic (Iran)</string>
+    <string name="settings_iran_direct_desc">Open banking apps &amp; local sites without turning off VPN</string>
+    <string name="settings_split_tunnel">App Split Tunneling</string>
+    <string name="settings_split_tunnel_desc">Choose which apps bypass or use the VPN</string>
+    <string name="settings_auto_update">Bulletproof Auto-Update</string>
+    <string name="settings_auto_update_desc">Direct-bind refresh outside dead tunnels &amp; daily reset schedule</string>
+    <string name="settings_daily_reset_time">Daily Reset Window</string>
+    <string name="settings_language">Language</string>
+    <string name="settings_theme">Appearance</string>
+    <string name="settings_theme_system">System</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_theme_light">Light</string>
+
+    <!-- Settings (Pro Mode) -->
+    <string name="settings_pro_mode">Pro Mode</string>
+    <string name="settings_pro_mode_desc">Unlock Fragment, Mux, FakeDNS, LAN Share &amp; Xray Logs</string>
+    <string name="settings_fragment">Anti-Disruption (Fragment)</string>
+    <string name="settings_fragment_desc">Splits TLS handshake to bypass heavy network interference</string>
+    <string name="settings_allow_lan">Share VPN on LAN / Hotspot</string>
+    <string name="settings_allow_lan_desc">Expose local SOCKS/HTTP proxy to devices on your network</string>
+    <string name="settings_fakedns">FakeDNS</string>
+    <string name="settings_mux">Mux Multiplexing</string>
+    <string name="settings_bypass_lan">Bypass Local Network (LAN)</string>
+    <string name="settings_view_logs">Live Core Logs</string>
+
+    <!-- Permissions & Battery -->
+    <string name="perm_battery_title">Keep Auto-Updates Reliable</string>
+    <string name="perm_battery_desc">Exclude FlowConnect from battery sleep so daily subscription resets update on time.</string>
+    <string name="perm_enable">Enable</string>
+    <string name="perm_later">Later</string>
+
+    <!-- Notification & Actions -->
+    <string name="notif_channel_vpn">VPN Connection</string>
+    <string name="notif_channel_updates">Subscription Updates</string>
+    <string name="notif_action_disconnect">Disconnect</string>
+    <string name="notif_action_next_server">Next Server</string>
+    <string name="about_section">About</string>
+    <string name="about_telegram">Telegram Channel / Contact</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save">Save</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_clear">Clear</string>
+</resources>

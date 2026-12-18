@@ -1,0 +1,31 @@
+# Gradle & Build outputs
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE & Local config
+.idea/
+*.iml
+local.properties
+.DS_Store
+Thumbs.db
+
+# NEVER commit signing keys or secrets!
+*.jks
+*.keystore
+*.p12
+*.pem
+*.b64
+*CREDENTIALS*.txt
+keystore.properties
+signing.properties
+
+# Large downloadable core binaries (fetched automatically by scripts/fetch_core_assets.sh)
+app/libs/*.aar
+app/src/main/assets/geoip.dat
+app/src/main/assets/geosite.dat
