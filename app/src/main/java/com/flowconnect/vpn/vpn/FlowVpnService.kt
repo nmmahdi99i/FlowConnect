@@ -208,7 +208,7 @@ class FlowVpnService : VpnService() {
         VpnRuntimeState.updateState(ConnectionState.CONNECTED)
         lastRebalanceMillis = System.currentTimeMillis()
         updateNotification(
-            title = "${targetNode.flagEmoji} ${targetNode.cleanName}",
+            title = targetNode.name,
             subtitle = getString(R.string.state_connected)
         )
 
@@ -223,22 +223,25 @@ class FlowVpnService : VpnService() {
     private suspend fun hotSwapToNode(newNode: ServerNodeEntity, settings: UserSettings): Boolean {
         VpnRuntimeState.updateState(ConnectionState.OPTIMIZING)
         updateNotification(
-            title = "${newNode.flagEmoji} ${newNode.cleanName}",
+            title = newNode.name,
             subtitle = getString(R.string.state_optimizing)
         )
 
-        val currentTunFd = tunInterface?.fd ?: run {
-            return establishTunAndStartCore(newNode, settings)
+        val currentTunFd = tunInterface?.fd
+        var ok = false
+        if (currentTunFd != null) {
+            val configJson = runCatching {
+                XrayConfigGenerator.generate(this, newNode, settings)
+            }.getOrElse {
+                LogBus.error("VpnService", "Config build failed for ${newNode.name}: ${it.message}")
+                return false
+            }
+            ok = xrayCore.start(configJson, currentTunFd)
         }
-
-        val configJson = runCatching {
-            XrayConfigGenerator.generate(this, newNode, settings)
-        }.getOrElse {
-            LogBus.error("VpnService", "Config build failed for ${newNode.cleanName}: ${it.message}")
-            return false
+        if (!ok) {
+            LogBus.info("VpnService", "Re-establishing TUN interface for ${newNode.name}")
+            ok = establishTunAndStartCore(newNode, settings)
         }
-
-        val ok = xrayCore.start(configJson, currentTunFd)
         if (ok) {
             activeNode = newNode
             FlowConnectApp.instance.preferences.setActiveServer(newNode.id, autoBest = settings.autoSelectBestServer)
@@ -246,22 +249,30 @@ class FlowVpnService : VpnService() {
             VpnRuntimeState.updateDiagnostic(DiagnosticStatus.NONE)
             VpnRuntimeState.updateState(ConnectionState.CONNECTED)
             updateNotification(
-                title = "${newNode.flagEmoji} ${newNode.cleanName}",
+                title = newNode.name,
                 subtitle = getString(R.string.state_connected)
             )
-            LogBus.info("VpnService", "Hot-swapped tunnel to ${newNode.cleanName}")
+            LogBus.info("VpnService", "Hot-swapped tunnel to ${newNode.name}")
         }
         return ok
     }
 
     private fun establishTunAndStartCore(node: ServerNodeEntity, settings: UserSettings): Boolean {
+        runCatching { XrayCoreController.ensureCoreEnvInitialized(this) }
+            .onFailure {
+                LogBus.error("VpnService", "Failed to init Xray core env: ${it.message}")
+                return false
+            }
+
         val configJson = runCatching {
             XrayConfigGenerator.generate(this, node, settings)
         }.getOrElse {
-            LogBus.error("VpnService", "Failed to build Xray JSON: ${it.message}")
+            LogBus.error("VpnService", "Failed to build Xray JSON for ${node.name}: ${it.message}")
             return false
         }
 
+        // Stop any running core before closing old TUN fd
+        xrayCore.stop()
         closeTun()
         val builder = Builder()
             .setSession(AppConfig.APP_NAME)
@@ -276,7 +287,10 @@ class FlowVpnService : VpnService() {
 
         applySplitTunneling(builder, settings)
 
-        tunInterface = runCatching { builder.establish() }.getOrNull()
+        tunInterface = runCatching { builder.establish() }.getOrElse {
+            LogBus.error("VpnService", "VpnService.Builder.establish() threw: ${it.message}")
+            null
+        }
         val tunFd = tunInterface?.fd ?: run {
             LogBus.error("VpnService", "VpnService.Builder.establish() returned null")
             return false
@@ -284,6 +298,7 @@ class FlowVpnService : VpnService() {
 
         val coreStarted = xrayCore.start(configJson, tunFd)
         if (!coreStarted) {
+            LogBus.error("VpnService", "Xray core failed to start: ${xrayCore.lastStartError ?: "unknown error"}")
             closeTun()
             return false
         }
@@ -502,8 +517,14 @@ class FlowVpnService : VpnService() {
     }
 
     private suspend fun probeTunnelLatency(): Int = withContext(Dispatchers.IO) {
-        val proxyClient = directClient.buildLocalProxyClient(connectTimeoutSec = 6, readTimeoutSec = 6)
         val probeUrls = listOf(AppConfig.HEALTH_CHECK_URL, AppConfig.FALLBACK_HEALTH_CHECK_URL)
+        // 1. Prefer native in-core delay probe through the active Xray instance
+        for (url in probeUrls) {
+            val coreMs = xrayCore.measureActiveDelay(url)
+            if (coreMs > 0) return@withContext coreMs
+        }
+        // 2. Fallback: HTTP 204 through local Xray HTTP inbound (127.0.0.1:10809)
+        val proxyClient = directClient.buildLocalProxyClient(connectTimeoutSec = 6, readTimeoutSec = 6)
         for (url in probeUrls) {
             try {
                 val start = SystemClock.elapsedRealtime()
@@ -555,7 +576,7 @@ class FlowVpnService : VpnService() {
                 activeNode?.let { node ->
                     if (VpnRuntimeState.current.connectionState == ConnectionState.CONNECTED) {
                         updateNotification(
-                            title = "${node.flagEmoji} ${node.cleanName}",
+                            title = node.name,
                             subtitle = "↓ ${formatSpeed(downBps)}   ↑ ${formatSpeed(upBps)}"
                         )
                     }

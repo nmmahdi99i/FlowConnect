@@ -24,18 +24,23 @@ data class ServerNodeEntity(
     val subscriptionId: Long,
     val protocol: ProtocolType,
     val rawUri: String,
-    val rawName: String,
-    val cleanName: String,
-    val countryCode: String = "UN",
-    val flagEmoji: String = "\uD83C\uDF10",
+    val name: String,                   // Exact remark from subscription URI (fallback: host:port)
     val address: String,
     val port: Int,
-    val transportTag: String = "",      // e.g. "VLESS • Reality • TCP" shown in Pro Mode
-    val latencyMs: Int = -1,            // -1 = untested, -2 = timeout/dead, >=0 = valid ms
+    val transportTag: String = "",      // e.g. "VLESS • REALITY • TCP" shown in Pro Mode
+    val latencyMs: Int = LATENCY_UNTESTED, // 0 = untested, -1 = timeout/failed, >0 = real ms
     val lastTestedMillis: Long = 0L,
     val isFavorite: Boolean = false,
     val sortOrder: Int = 0
 ) {
     val isHealthy: Boolean
-        get() = latencyMs in 1..4999
+        get() = latencyMs in 1..15000
+
+    val isTimeout: Boolean
+        get() = latencyMs < 0
+
+    companion object {
+        const val LATENCY_UNTESTED = 0
+        const val LATENCY_TIMEOUT = -1
+    }
 }

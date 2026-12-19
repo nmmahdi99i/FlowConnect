@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -99,6 +100,32 @@ class MainActivity : AppCompatActivity() {
             }
 
             val showBatteryPrompt = !settings.batteryPromptDismissed && !isIgnoringBatteryOptimizations()
+
+            val hasActiveBackTarget =
+                showLogsDialog ||
+                    showResetTimeDialog ||
+                    showSplitTunnelDialog ||
+                    showAddSubDialog ||
+                    showManageSubsSheet ||
+                    showServersSheet ||
+                    showSettings
+
+            // System Back stack: close topmost dialog/sheet first, then Settings -> Home,
+            // and only allow Activity exit when already on Home with nothing open.
+            BackHandler(enabled = hasActiveBackTarget) {
+                when {
+                    showLogsDialog -> showLogsDialog = false
+                    showResetTimeDialog -> showResetTimeDialog = false
+                    showSplitTunnelDialog -> showSplitTunnelDialog = false
+                    showAddSubDialog -> {
+                        deepLinkUrlState.value = null
+                        showAddSubDialog = false
+                    }
+                    showManageSubsSheet -> showManageSubsSheet = false
+                    showServersSheet -> showServersSheet = false
+                    showSettings -> showSettings = false
+                }
+            }
 
             FlowConnectTheme(themeMode = settings.themeMode) {
                 if (showSettings) {

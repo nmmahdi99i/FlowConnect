@@ -1,6 +1,5 @@
 package com.flowconnect.vpn.updater
 
-import android.util.Base64
 import java.net.URLDecoder
 
 data class ParsedSubscriptionMeta(
@@ -62,9 +61,7 @@ object SubscriptionHeaderParser {
         val trimmed = raw.trim()
         if (trimmed.startsWith("base64:", ignoreCase = true)) {
             val b64 = trimmed.substringAfter(":").trim()
-            return runCatching {
-                String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
-            }.getOrDefault(trimmed)
+            return ConfigLinkParser.safeBase64Decode(b64) ?: trimmed
         }
         return runCatching {
             URLDecoder.decode(trimmed, "UTF-8")

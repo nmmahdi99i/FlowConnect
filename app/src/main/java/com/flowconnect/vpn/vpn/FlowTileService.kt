@@ -81,7 +81,7 @@ class FlowTileService : TileService() {
             ConnectionState.CONNECTED -> {
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = snap.activeServer?.cleanName ?: getString(R.string.state_connected)
+                    tile.subtitle = snap.activeServer?.name ?: getString(R.string.state_connected)
                 }
             }
             ConnectionState.CONNECTING,

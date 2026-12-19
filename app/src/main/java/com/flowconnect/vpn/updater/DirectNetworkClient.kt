@@ -18,22 +18,65 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
+enum class FetchPath {
+    SYSTEM_DEFAULT,
+    DIRECT_PHYSICAL,
+    LOCAL_PROXY
+}
+
 data class FetchResponse(
     val url: String,
     val statusCode: Int,
     val body: String,
     val headers: Map<String, String>,
-    val usedDirectNetwork: Boolean
+    val usedDirectNetwork: Boolean,
+    val fetchPath: FetchPath = if (usedDirectNetwork) FetchPath.DIRECT_PHYSICAL else FetchPath.SYSTEM_DEFAULT
 )
 
 class DirectNetworkClient(private val context: Context) {
+
+    companion object {
+        private const val SUBSCRIPTION_USER_AGENT =
+            "v2rayNG/1.9.30 (FlowConnect/1.0.1; Android; Hiddify; Happ)"
+
+        /**
+         * Determines the optimal network fallback order:
+         * - When FlowConnect's own VPN is NOT connected (including when ANOTHER VPN app is active):
+         *   1. SYSTEM_DEFAULT (uses system active route / other active VPN!)
+         *   2. DIRECT_PHYSICAL (bypasses VPN via physical Wi-Fi/Cellular if default failed)
+         * - When FlowConnect's own VPN IS connected:
+         *   - With directBypassEnabled: DIRECT_PHYSICAL -> LOCAL_PROXY -> SYSTEM_DEFAULT
+         *   - Without directBypassEnabled: LOCAL_PROXY -> DIRECT_PHYSICAL -> SYSTEM_DEFAULT
+         */
+        fun resolveFetchOrder(
+            isOwnVpnActive: Boolean,
+            directBypassEnabled: Boolean
+        ): List<FetchPath> {
+            return if (!isOwnVpnActive) {
+                listOf(FetchPath.SYSTEM_DEFAULT, FetchPath.DIRECT_PHYSICAL)
+            } else if (directBypassEnabled) {
+                listOf(FetchPath.DIRECT_PHYSICAL, FetchPath.LOCAL_PROXY, FetchPath.SYSTEM_DEFAULT)
+            } else {
+                listOf(FetchPath.LOCAL_PROXY, FetchPath.DIRECT_PHYSICAL, FetchPath.SYSTEM_DEFAULT)
+            }
+        }
+
+        fun looksLikeHtmlErrorPage(body: String): Boolean {
+            val sample = body.trim().take(400).lowercase()
+            return sample.contains("<!doctype html") ||
+                sample.contains("<html") ||
+                sample.contains("<head>") ||
+                sample.contains("502 bad gateway") ||
+                (sample.contains("cloudflare") && sample.contains("<body"))
+        }
+    }
 
     private val connectivityManager: ConnectivityManager?
         get() = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
     /**
      * Finds the active physical (non-VPN) network with internet capability.
-     * Prefers validated Wi-Fi or Cellular networks so requests never enter a dead TUN interface.
+     * Prefers validated Wi-Fi / Cellular / Ethernet networks so requests never enter a dead TUN interface.
      */
     @Suppress("DEPRECATION")
     fun findPhysicalNetwork(): Network? {
@@ -42,15 +85,16 @@ class DirectNetworkClient(private val context: Context) {
             val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
             val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             val isNotVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            val isPhysicalTransport =
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
 
-            if (hasInternet && isNotVpn && isPhysicalTransport) {
+            if (hasInternet && isNotVpn) {
                 val validatedScore = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 10 else 0
-                val wifiScore = if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) 2 else 1
-                Pair(network, validatedScore + wifiScore)
+                val transportScore = when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 4
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+                    else -> 1
+                }
+                Pair(network, validatedScore + transportScore)
             } else {
                 null
             }
@@ -59,17 +103,34 @@ class DirectNetworkClient(private val context: Context) {
     }
 
     /**
-     * True if Wi-Fi / Cellular / Ethernet has active internet outside VPN.
+     * True if any physical (non-VPN) network has internet capability.
      */
     fun hasPhysicalInternet(): Boolean {
-        return findPhysicalNetwork() != null
+        if (findPhysicalNetwork() != null) return true
+        val cm = connectivityManager ?: return false
+        val activeCaps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /**
+     * Builds a standard OkHttpClient using Android's system default route.
+     * Works on normal internet AND seamlessly routes through another active VPN app.
+     */
+    fun buildSystemDefaultClient(connectTimeoutSec: Long = 12, readTimeoutSec: Long = 12): OkHttpClient {
+        return OkHttpClient.Builder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .build()
     }
 
     /**
      * Builds an OkHttpClient whose SocketFactory AND DNS resolver are both bound directly
      * to the physical network. Binding DNS as well prevents FakeDNS / dead-TUN DNS lock-in.
      */
-    fun buildDirectClient(connectTimeoutSec: Long = 10, readTimeoutSec: Long = 15): OkHttpClient? {
+    fun buildDirectClient(connectTimeoutSec: Long = 12, readTimeoutSec: Long = 12): OkHttpClient? {
         val physicalNetwork = findPhysicalNetwork() ?: return null
         val directDns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
@@ -89,15 +150,15 @@ class DirectNetworkClient(private val context: Context) {
             .followSslRedirects(true)
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
             .build()
     }
 
     /**
-     * Builds an OkHttpClient routed through local Xray HTTP proxy (used only as fallback
-     * if the subscription domain is blocked on the direct ISP network while VPN is alive).
+     * Builds an OkHttpClient routed through FlowConnect's local Xray HTTP proxy (127.0.0.1:10809).
+     * Only used when FlowConnect's own VPN tunnel is active.
      */
-    fun buildLocalProxyClient(connectTimeoutSec: Long = 10, readTimeoutSec: Long = 15): OkHttpClient {
+    fun buildLocalProxyClient(connectTimeoutSec: Long = 12, readTimeoutSec: Long = 12): OkHttpClient {
         val localProxy = Proxy(
             Proxy.Type.HTTP,
             InetSocketAddress("127.0.0.1", AppConfig.LOCAL_HTTP_PORT)
@@ -108,25 +169,26 @@ class DirectNetworkClient(private val context: Context) {
             .followSslRedirects(true)
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
             .build()
     }
 
     /**
-     * Performs a validated HTTP GET with retry backoff.
-     * Rejects empty responses and HTML error pages (e.g. Cloudflare 502/522 during server reset).
+     * Performs a validated HTTP GET with retry backoff on the requested [path].
+     * Strips UTF-8 BOM & whitespace, rejects empty responses and HTML error pages,
+     * and logs exact HTTP status / exception in Pro Logs.
      */
     suspend fun fetchSubscriptionPayload(
         url: String,
-        useDirectPhysical: Boolean,
+        path: FetchPath,
         maxAttempts: Int = 2
     ): Result<FetchResponse> = withContext(Dispatchers.IO) {
-        val client = if (useDirectPhysical) {
-            buildDirectClient() ?: return@withContext Result.failure(
+        val client = when (path) {
+            FetchPath.SYSTEM_DEFAULT -> buildSystemDefaultClient()
+            FetchPath.DIRECT_PHYSICAL -> buildDirectClient() ?: return@withContext Result.failure(
                 IOException("No active physical network available for direct fetch")
             )
-        } else {
-            buildLocalProxyClient()
+            FetchPath.LOCAL_PROXY -> buildLocalProxyClient()
         }
 
         var lastError: Throwable = IOException("Unknown fetch failure")
@@ -134,7 +196,7 @@ class DirectNetworkClient(private val context: Context) {
             try {
                 val request = Request.Builder()
                     .url(url)
-                    .header("User-Agent", "FlowConnect/1.0 (v2rayNG; Hiddify; Happ)")
+                    .header("User-Agent", SUBSCRIPTION_USER_AGENT)
                     .header("Accept", "text/plain, */*")
                     .header("Cache-Control", "no-cache, no-store")
                     .header("Pragma", "no-cache")
@@ -143,7 +205,8 @@ class DirectNetworkClient(private val context: Context) {
 
                 client.newCall(request).execute().use { response ->
                     val code = response.code
-                    val bodyText = response.body?.string().orEmpty().trim()
+                    val rawBody = response.body?.string().orEmpty()
+                    val bodyText = ConfigLinkParser.stripBom(rawBody).trim()
                     val headerMap = buildMap {
                         for (i in 0 until response.headers.size) {
                             put(response.headers.name(i).lowercase(), response.headers.value(i))
@@ -151,13 +214,13 @@ class DirectNetworkClient(private val context: Context) {
                     }
 
                     if (!response.isSuccessful) {
-                        throw IOException("HTTP $code from $url")
+                        throw IOException("HTTP $code (${response.message.ifBlank { "error" }}) from $url")
                     }
                     if (bodyText.isBlank()) {
-                        throw IOException("Empty subscription body from $url")
+                        throw IOException("Empty subscription body (HTTP $code) from $url")
                     }
                     if (looksLikeHtmlErrorPage(bodyText)) {
-                        throw IOException("Received HTML error page instead of subscription payload")
+                        throw IOException("Server returned HTML page instead of subscription configs ($url)")
                     }
 
                     return@withContext Result.success(
@@ -166,18 +229,19 @@ class DirectNetworkClient(private val context: Context) {
                             statusCode = code,
                             body = bodyText,
                             headers = headerMap,
-                            usedDirectNetwork = useDirectPhysical
+                            usedDirectNetwork = path == FetchPath.DIRECT_PHYSICAL,
+                            fetchPath = path
                         )
                     )
                 }
             } catch (e: Throwable) {
                 lastError = e
                 LogBus.error(
-                    "DirectNet",
-                    "Attempt $attempt/$maxAttempts failed (${if (useDirectPhysical) "DIRECT" else "PROXY"}) [$url]: ${e.message}"
+                    "SubFetch",
+                    "Attempt $attempt/$maxAttempts failed [${path.name}] ($url): ${e.javaClass.simpleName}: ${e.message}"
                 )
                 if (attempt < maxAttempts) {
-                    delay(800L * attempt)
+                    delay(600L * attempt)
                 }
             }
         }
@@ -202,14 +266,5 @@ class DirectNetworkClient(private val context: Context) {
             }
         }
         false
-    }
-
-    private fun looksLikeHtmlErrorPage(body: String): Boolean {
-        val sample = body.take(300).lowercase()
-        return sample.contains("<!doctype html") ||
-            sample.contains("<html") ||
-            sample.contains("<head>") ||
-            sample.contains("502 bad gateway") ||
-            sample.contains("cloudflare") && sample.contains("<body")
     }
 }

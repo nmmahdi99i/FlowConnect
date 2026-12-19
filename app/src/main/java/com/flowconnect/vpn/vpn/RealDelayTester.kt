@@ -1,13 +1,11 @@
 package com.flowconnect.vpn.vpn
 
 import android.content.Context
-import android.os.SystemClock
 import com.flowconnect.vpn.FlowConnectApp
 import com.flowconnect.vpn.core.AppConfig
 import com.flowconnect.vpn.core.LogBus
 import com.flowconnect.vpn.data.local.entity.ServerNodeEntity
 import com.flowconnect.vpn.data.preferences.UserSettings
-import com.flowconnect.vpn.updater.DirectNetworkClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -15,18 +13,43 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.net.InetSocketAddress
-import java.net.Socket
+import kotlinx.coroutines.withTimeoutOrNull
 
 class RealDelayTester(private val context: Context) {
 
-    private val directClient = DirectNetworkClient(context)
     private val xrayHelper = XrayCoreController(context, onProtectSocket = { true }, onCoreShutdown = {})
     private val nodeDao = FlowConnectApp.instance.database.serverNodeDao()
 
+    companion object {
+        private const val MAX_CONCURRENT_PROBES = 3
+        private const val SINGLE_PROBE_TIMEOUT_MS = 6_500L
+
+        /**
+         * Sorts servers strictly:
+         * 1. Healthy servers (latencyMs > 0) sorted ascending by latency
+         * 2. Untested servers (latencyMs == 0)
+         * 3. Timed-out / failed servers (latencyMs < 0)
+         */
+        fun sortNodesByPing(nodes: List<ServerNodeEntity>): List<ServerNodeEntity> {
+            return nodes.sortedWith(
+                compareBy<ServerNodeEntity>(
+                    {
+                        when {
+                            it.latencyMs > 0 -> 0
+                            it.latencyMs == ServerNodeEntity.LATENCY_UNTESTED -> 1
+                            else -> 2
+                        }
+                    },
+                    { if (it.latencyMs > 0) it.latencyMs else Int.MAX_VALUE },
+                    { it.sortOrder }
+                )
+            )
+        }
+    }
+
     /**
-     * Tests all nodes for a subscription with bounded concurrency (max 6 parallel probes),
-     * persists latencies in Room, and returns updated nodes sorted by fastest latency.
+     * Tests all nodes for a subscription with bounded concurrency (max 3 parallel probes),
+     * persists real end-to-end latencies in Room, and returns nodes sorted strictly by latency.
      */
     suspend fun testSubscriptionNodes(
         subscriptionId: Long,
@@ -34,10 +57,16 @@ class RealDelayTester(private val context: Context) {
     ): List<ServerNodeEntity> = withContext(Dispatchers.IO) {
         VpnRuntimeState.setTestingPings(true)
         try {
+            // Guarantee Go mobile context + geo assets + initCoreEnv are ready BEFORE any probe
+            runCatching { XrayCoreController.ensureCoreEnvInitialized(context) }
+                .onFailure {
+                    LogBus.error("DelayTest", "Core env init failed before ping test: ${it.message}")
+                }
+
             val nodes = nodeDao.getBySubscription(subscriptionId)
             if (nodes.isEmpty()) return@withContext emptyList()
 
-            val semaphore = Semaphore(permits = 6)
+            val semaphore = Semaphore(permits = MAX_CONCURRENT_PROBES)
             val tested = coroutineScope {
                 nodes.map { node ->
                     async {
@@ -54,66 +83,52 @@ class RealDelayTester(private val context: Context) {
             }
 
             val healthyCount = tested.count { it.isHealthy }
-            LogBus.info("DelayTest", "Tested ${tested.size} servers ($healthyCount healthy)")
+            LogBus.info("DelayTest", "Real delay test complete: $healthyCount/${tested.size} servers healthy")
 
-            tested.sortedWith(
-                compareBy<ServerNodeEntity>(
-                    { if (it.isHealthy) 0 else 1 },
-                    { if (it.isHealthy) it.latencyMs else Int.MAX_VALUE },
-                    { it.sortOrder }
-                )
-            )
+            sortNodesByPing(tested)
         } finally {
             VpnRuntimeState.setTestingPings(false)
         }
     }
 
     /**
-     * Measures real end-to-end outbound delay via Xray core first; falls back to direct physical
-     * TCP handshake latency if Xray delay probe is unavailable.
-     * Returns latency in ms (> 0) or -2 for timeout/unreachable.
+     * Measures real end-to-end outbound HTTP 204 delay through Xray core.
+     * Never reports 0 ms or fake TCP-only pings.
+     * Returns latency in ms (> 0) or ServerNodeEntity.LATENCY_TIMEOUT (-1) on timeout/error.
      */
     suspend fun measureSingleNode(
         node: ServerNodeEntity,
         settings: UserSettings
     ): Int = withContext(Dispatchers.IO) {
-        // 1. Prefer real HTTP 204 delay through Xray core (true end-to-end latency)
-        val realDelay = runCatching {
-            val json = XrayConfigGenerator.generate(
+        val json = runCatching {
+            XrayConfigGenerator.generate(
                 context = context,
                 node = node,
                 settings = settings,
                 forDelayTestOnly = true
             )
-            xrayHelper.measureOutboundDelay(json, AppConfig.HEALTH_CHECK_URL)
-        }.getOrDefault(-1)
-
-        if (realDelay in 1..4999) {
-            return@withContext realDelay
+        }.getOrElse { e ->
+            LogBus.error("DelayTest", "[${node.name}] Invalid config JSON: ${e.message}")
+            return@withContext ServerNodeEntity.LATENCY_TIMEOUT
         }
 
-        // 2. Fallback: direct physical-network TCP connect time (never loops into dead TUN)
-        measurePhysicalTcpPing(node.address, node.port)
-    }
-
-    private fun measurePhysicalTcpPing(host: String, port: Int, timeoutMs: Int = 3500): Int {
-        val physicalNetwork = directClient.findPhysicalNetwork()
-        var socket: Socket? = null
-        return try {
-            val start = SystemClock.elapsedRealtime()
-            val address = if (physicalNetwork != null) {
-                physicalNetwork.getByName(host)
-            } else {
-                java.net.InetAddress.getByName(host)
+        val probeUrls = listOf(AppConfig.HEALTH_CHECK_URL, AppConfig.FALLBACK_HEALTH_CHECK_URL)
+        for (url in probeUrls) {
+            val result = withTimeoutOrNull(SINGLE_PROBE_TIMEOUT_MS) {
+                xrayHelper.measureOutboundDelay(
+                    configJson = json,
+                    testUrl = url,
+                    nodeLabel = node.name
+                )
             }
-            socket = physicalNetwork?.socketFactory?.createSocket() ?: Socket()
-            socket.connect(InetSocketAddress(address, port), timeoutMs)
-            val elapsed = (SystemClock.elapsedRealtime() - start).toInt().coerceAtLeast(1)
-            if (elapsed <= timeoutMs) elapsed else -2
-        } catch (_: Throwable) {
-            -2
-        } finally {
-            runCatching { socket?.close() }
+            if (result != null && result > 0) {
+                return@withContext result
+            }
+            if (result == null) {
+                LogBus.error("DelayTest", "[${node.name}] Probe timed out after ${SINGLE_PROBE_TIMEOUT_MS}ms ($url)")
+            }
         }
+
+        ServerNodeEntity.LATENCY_TIMEOUT
     }
 }

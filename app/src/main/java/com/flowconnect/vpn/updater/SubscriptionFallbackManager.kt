@@ -2,15 +2,15 @@ package com.flowconnect.vpn.updater
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import com.flowconnect.vpn.FlowConnectApp
 import com.flowconnect.vpn.core.LogBus
-import com.flowconnect.vpn.data.local.entity.ServerNodeEntity
 import com.flowconnect.vpn.data.local.entity.SubscriptionEntity
+import com.flowconnect.vpn.vpn.VpnRuntimeState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.net.URI
 
 sealed class SyncResult {
     data class Success(
@@ -32,6 +32,71 @@ class SubscriptionFallbackManager(private val context: Context) {
     companion object {
         // Prevent overlapping syncs from Alarm + Watchdog + NetworkCallback at the same second
         private val syncMutex = Mutex()
+
+        /**
+         * Builds ordered fallback mirror list (pure JVM-testable):
+         * 1. Last known working URL (fastest hit)
+         * 2. Primary URL
+         * 3. Explicit user backup URLs
+         * 4. Auto-derived standard mirrors (https://sub.<root>, https://<root>, http://<root>)
+         */
+        fun buildCandidateUrls(
+            subscription: SubscriptionEntity,
+            autoGenerateMirrors: Boolean
+        ): List<String> {
+            val ordered = LinkedHashSet<String>()
+
+            if (subscription.lastSuccessfulUrl.isNotBlank()) {
+                ordered.add(subscription.lastSuccessfulUrl.trim())
+            }
+            ordered.add(subscription.primaryUrl.trim())
+            subscription.backupUrls.forEach { if (it.isNotBlank()) ordered.add(it.trim()) }
+
+            if (autoGenerateMirrors) {
+                val parsed = runCatching { URI(subscription.primaryUrl.trim()) }.getOrNull()
+                val host = parsed?.host
+                val pathAndQuery = buildString {
+                    append(parsed?.rawPath.orEmpty())
+                    if (!parsed?.rawQuery.isNullOrBlank()) {
+                        append("?")
+                        append(parsed?.rawQuery)
+                    }
+                }
+
+                if (!host.isNullOrBlank() && !isIpAddress(host)) {
+                    val rootHost = host.removePrefix("sub.")
+                    val portSuffix = if (parsed.port != -1 && parsed.port != 80 && parsed.port != 443) {
+                        ":${parsed.port}"
+                    } else {
+                        ""
+                    }
+                    ordered.add("https://sub.$rootHost$portSuffix$pathAndQuery")
+                    ordered.add("https://$rootHost$portSuffix$pathAndQuery")
+                    ordered.add("http://$rootHost$portSuffix$pathAndQuery")
+                }
+            }
+
+            return ordered.filter {
+                it.startsWith("http://", ignoreCase = true) ||
+                    it.startsWith("https://", ignoreCase = true)
+            }
+        }
+
+        fun normalizeUrl(raw: String): String? {
+            val trimmed = ConfigLinkParser.stripBom(raw).trim()
+            if (trimmed.isBlank()) return null
+            val withScheme = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                trimmed
+            } else {
+                "https://$trimmed"
+            }
+            val uri = runCatching { URI(withScheme) }.getOrNull() ?: return null
+            return if (!uri.host.isNullOrBlank()) withScheme else null
+        }
+
+        private fun isIpAddress(host: String): Boolean {
+            return Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(host) || host.contains(":")
+        }
     }
 
     /**
@@ -43,7 +108,7 @@ class SubscriptionFallbackManager(private val context: Context) {
         customName: String = "",
         backupUrls: List<String> = emptyList()
     ): SyncResult = withContext(Dispatchers.IO) {
-        val cleanedInput = rawInput.trim()
+        val cleanedInput = ConfigLinkParser.stripBom(rawInput).trim()
         if (cleanedInput.isBlank()) {
             return@withContext SyncResult.Failure("Empty input")
         }
@@ -80,7 +145,7 @@ class SubscriptionFallbackManager(private val context: Context) {
             .filter { it != normalizedPrimary }
             .distinct()
 
-        val hostLabel = runCatching { Uri.parse(normalizedPrimary).host }.getOrNull() ?: "Subscription"
+        val hostLabel = runCatching { URI(normalizedPrimary).host }.getOrNull() ?: "Subscription"
         val subDao = db.subscriptionDao()
         subDao.clearSelection()
         val newId = subDao.insert(
@@ -96,10 +161,11 @@ class SubscriptionFallbackManager(private val context: Context) {
     }
 
     /**
-     * Synchronizes a single subscription using:
-     * 1. Direct physical-network bypass (outside dead VPN tunnel) across all candidate URLs.
-     * 2. Local proxy fallback ONLY if direct ISP access failed on all mirrors.
-     * 3. Strict payload parsing & non-empty validation before replacing Room nodes.
+     * Synchronizes a single subscription using Smart Dual-Path Fetching:
+     * - When FlowConnect VPN is OFF (including when another VPN is ON):
+     *   Tries SYSTEM_DEFAULT first, then falls back to DIRECT_PHYSICAL.
+     * - When FlowConnect VPN is ON:
+     *   Tries DIRECT_PHYSICAL first (outside dead tunnel), then LOCAL_PROXY, then SYSTEM_DEFAULT.
      */
     suspend fun syncSubscription(
         subscriptionId: Long,
@@ -118,21 +184,24 @@ class SubscriptionFallbackManager(private val context: Context) {
 
             val settings = prefs.currentSettings()
             val candidates = buildCandidateUrls(subscription, settings.autoGenerateMirrors)
-            LogBus.info("SubSync", "Starting sync for '${subscription.name}' (${candidates.size} mirrors)")
+            val isOwnVpnActive = VpnRuntimeState.current.isTunnelActive
+            val fetchPaths = DirectNetworkClient.resolveFetchOrder(
+                isOwnVpnActive = isOwnVpnActive,
+                directBypassEnabled = settings.directBypassSubUpdate
+            )
 
-            val tryModes = if (settings.directBypassSubUpdate) {
-                listOf(true, false) // Direct physical network first, proxy second as fallback
-            } else {
-                listOf(false, true)
-            }
+            LogBus.info(
+                "SubSync",
+                "Syncing '${subscription.name}' (${candidates.size} URLs, paths=${fetchPaths.joinToString("->")}, ownVpn=$isOwnVpnActive)"
+            )
 
-            var lastErrorMessage = "All mirrors failed"
+            var lastErrorMessage = "Could not reach any subscription mirror"
 
-            for (useDirect in tryModes) {
+            for (path in fetchPaths) {
                 for (candidateUrl in candidates) {
                     val fetchResult = directClient.fetchSubscriptionPayload(
                         url = candidateUrl,
-                        useDirectPhysical = useDirect,
+                        path = path,
                         maxAttempts = 2
                     )
 
@@ -144,7 +213,7 @@ class SubscriptionFallbackManager(private val context: Context) {
                     val response = fetchResult.getOrThrow()
                     val parsedNodes = ConfigLinkParser.parseSubscriptionPayload(subscriptionId, response.body)
                     if (parsedNodes.isEmpty()) {
-                        lastErrorMessage = "Mirror returned 0 valid servers ($candidateUrl)"
+                        lastErrorMessage = "No valid configs in response (HTTP ${response.statusCode}, $candidateUrl)"
                         LogBus.error("SubSync", lastErrorMessage)
                         continue
                     }
@@ -165,8 +234,9 @@ class SubscriptionFallbackManager(private val context: Context) {
                     }
 
                     val meta = SubscriptionHeaderParser.parse(response.headers)
+                    val primaryHost = runCatching { URI(subscription.primaryUrl).host }.getOrNull()
                     val updatedSub = subscription.copy(
-                        name = if (subscription.name == Uri.parse(subscription.primaryUrl).host && !meta.profileTitle.isNullOrBlank()) {
+                        name = if (subscription.name == primaryHost && !meta.profileTitle.isNullOrBlank()) {
                             meta.profileTitle
                         } else {
                             subscription.name
@@ -186,7 +256,7 @@ class SubscriptionFallbackManager(private val context: Context) {
 
                     LogBus.info(
                         "SubSync",
-                        "Synced ${mergedNodes.size} servers via ${if (useDirect) "DIRECT" else "PROXY"} (${response.url})"
+                        "Synced ${mergedNodes.size} servers via ${path.name} (${response.url})"
                     )
 
                     val event = SubscriptionUpdatedEvent(
@@ -202,7 +272,7 @@ class SubscriptionFallbackManager(private val context: Context) {
                         subscription = updatedSub,
                         nodeCount = mergedNodes.size,
                         usedUrl = response.url,
-                        usedDirectNetwork = useDirect
+                        usedDirectNetwork = path == FetchPath.DIRECT_PHYSICAL
                     )
                 }
             }
@@ -244,68 +314,6 @@ class SubscriptionFallbackManager(private val context: Context) {
             }
         }
         successCount
-    }
-
-    /**
-     * Builds ordered fallback mirror list:
-     * 1. Last known working URL (fastest hit)
-     * 2. Primary URL
-     * 3. Explicit user backup URLs
-     * 4. Auto-derived standard mirrors (https://sub.<root>, https://<root>, http://<root>)
-     */
-    fun buildCandidateUrls(
-        subscription: SubscriptionEntity,
-        autoGenerateMirrors: Boolean
-    ): List<String> {
-        val ordered = LinkedHashSet<String>()
-
-        if (subscription.lastSuccessfulUrl.isNotBlank()) {
-            ordered.add(subscription.lastSuccessfulUrl)
-        }
-        ordered.add(subscription.primaryUrl)
-        ordered.addAll(subscription.backupUrls)
-
-        if (autoGenerateMirrors) {
-            val parsed = runCatching { Uri.parse(subscription.primaryUrl) }.getOrNull()
-            val host = parsed?.host
-            val pathAndQuery = buildString {
-                append(parsed?.encodedPath.orEmpty())
-                if (!parsed?.encodedQuery.isNullOrBlank()) {
-                    append("?")
-                    append(parsed?.encodedQuery)
-                }
-            }
-
-            if (!host.isNullOrBlank() && !isIpAddress(host)) {
-                val rootHost = host.removePrefix("sub.")
-                val portSuffix = if (parsed.port != -1 && parsed.port != 80 && parsed.port != 443) {
-                    ":${parsed.port}"
-                } else {
-                    ""
-                }
-                ordered.add("https://sub.$rootHost$portSuffix$pathAndQuery")
-                ordered.add("https://$rootHost$portSuffix$pathAndQuery")
-                ordered.add("http://$rootHost$portSuffix$pathAndQuery")
-            }
-        }
-
-        return ordered.filter { it.startsWith("http://") || it.startsWith("https://") }
-    }
-
-    private fun normalizeUrl(raw: String): String? {
-        val trimmed = raw.trim()
-        if (trimmed.isBlank()) return null
-        val withScheme = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
-            trimmed
-        } else {
-            "https://$trimmed"
-        }
-        val uri = runCatching { Uri.parse(withScheme) }.getOrNull() ?: return null
-        return if (!uri.host.isNullOrBlank()) withScheme else null
-    }
-
-    private fun isIpAddress(host: String): Boolean {
-        return Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(host) || host.contains(":")
     }
 
     private fun notifyVpnServiceOfUpdate(subscriptionId: Long, forceHotReload: Boolean) {

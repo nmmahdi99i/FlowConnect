@@ -44,7 +44,7 @@ object AutoSwitchEngine {
             return SwitchDecision(
                 shouldSwitch = true,
                 targetNode = bestCandidate,
-                reason = "Previous node replaced after subscription update -> ${bestCandidate.cleanName}"
+                reason = "Previous node replaced after subscription update -> ${bestCandidate.name}"
             )
         }
 
@@ -59,7 +59,7 @@ object AutoSwitchEngine {
             return SwitchDecision(
                 shouldSwitch = true,
                 targetNode = fallback,
-                reason = "Failover triggered -> ${fallback.cleanName} (${fallback.latencyMs}ms)"
+                reason = "Failover triggered -> ${fallback.name} (${fallback.latencyMs}ms)"
             )
         }
 
@@ -68,7 +68,7 @@ object AutoSwitchEngine {
                 SwitchDecision(
                     shouldSwitch = true,
                     targetNode = bestCandidate,
-                    reason = "Current node unhealthy -> failover to ${bestCandidate.cleanName}"
+                    reason = "Current node unhealthy -> failover to ${bestCandidate.name}"
                 )
             } else {
                 SwitchDecision(false, currentNode, "Stable mode holding healthy node")
@@ -87,7 +87,7 @@ object AutoSwitchEngine {
         return if (!currentNode.isHealthy || improvement >= AppConfig.AUTO_SWITCH_HYSTERESIS_MS) {
             LogBus.info(
                 "AutoSwitch",
-                "Switching ${currentNode.cleanName} (${currentPing}ms) -> ${bestCandidate.cleanName} (${bestPing}ms)"
+                "Switching ${currentNode.name} (${currentPing}ms) -> ${bestCandidate.name} (${bestPing}ms)"
             )
             SwitchDecision(
                 shouldSwitch = true,
@@ -104,13 +104,7 @@ object AutoSwitchEngine {
      */
     fun pickNextNode(nodes: List<ServerNodeEntity>, currentNodeId: Long): ServerNodeEntity? {
         if (nodes.isEmpty()) return null
-        val ordered = nodes.sortedWith(
-            compareBy<ServerNodeEntity>(
-                { if (it.isHealthy) 0 else 1 },
-                { if (it.isHealthy) it.latencyMs else Int.MAX_VALUE },
-                { it.sortOrder }
-            )
-        )
+        val ordered = RealDelayTester.sortNodesByPing(nodes)
         val currentIdx = ordered.indexOfFirst { it.id == currentNodeId }
         val nextIdx = if (currentIdx == -1) 0 else (currentIdx + 1) % ordered.size
         return ordered[nextIdx]

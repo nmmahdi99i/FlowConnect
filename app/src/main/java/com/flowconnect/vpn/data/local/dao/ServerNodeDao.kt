@@ -15,7 +15,7 @@ interface ServerNodeDao {
         SELECT * FROM server_nodes
         WHERE subscriptionId = :subscriptionId
         ORDER BY 
-            CASE WHEN latencyMs > 0 THEN 0 WHEN latencyMs = -1 THEN 1 ELSE 2 END ASC,
+            CASE WHEN latencyMs > 0 THEN 0 WHEN latencyMs = 0 THEN 1 ELSE 2 END ASC,
             CASE WHEN latencyMs > 0 THEN latencyMs ELSE 999999 END ASC,
             sortOrder ASC
         """

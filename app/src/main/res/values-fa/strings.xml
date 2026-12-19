@@ -45,6 +45,8 @@
     <string name="sub_last_updated">بروزرسانی: %1$s</string>
     <string name="sub_manage">مدیریت اشتراک‌ها</string>
     <string name="sub_delete">حذف</string>
+    <string name="sub_sync_success">%1$d سرور با موفقیت همگام‌سازی شد</string>
+    <string name="sub_sync_failed">خطا در بروزرسانی اشتراک: %1$s</string>
 
     <!-- Server Sheet -->
     <string name="servers_title">لیست سرورها</string>

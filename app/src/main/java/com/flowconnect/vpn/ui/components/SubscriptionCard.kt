@@ -221,6 +221,17 @@ fun SubscriptionCard(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+
+            if (!subscription.lastUpdateError.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.sub_sync_failed, subscription.lastUpdateError),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

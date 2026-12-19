@@ -8,6 +8,7 @@ import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.flowconnect.vpn.FlowConnectApp
+import com.flowconnect.vpn.R
 import com.flowconnect.vpn.core.LogBus
 import com.flowconnect.vpn.core.LogEntry
 import com.flowconnect.vpn.data.local.entity.ServerNodeEntity
@@ -130,11 +131,14 @@ class FlowViewModel(application: Application) : AndroidViewModel(application) {
 
             when (result) {
                 is SyncResult.Success -> {
-                    _messages.tryEmit("${result.subscription.name}: ${result.nodeCount} servers synced")
+                    _messages.tryEmit(
+                        "${result.subscription.name}: " +
+                            appContext.getString(R.string.sub_sync_success, result.nodeCount)
+                    )
                     testAllPings()
                 }
                 is SyncResult.Failure -> {
-                    _messages.tryEmit(result.reason)
+                    _messages.tryEmit(appContext.getString(R.string.sub_sync_failed, result.reason))
                 }
             }
         }
@@ -153,10 +157,10 @@ class FlowViewModel(application: Application) : AndroidViewModel(application) {
             _isSyncingSub.value = false
             when (result) {
                 is SyncResult.Success -> {
-                    _messages.tryEmit("Synced ${result.nodeCount} servers")
+                    _messages.tryEmit(appContext.getString(R.string.sub_sync_success, result.nodeCount))
                 }
                 is SyncResult.Failure -> {
-                    _messages.tryEmit(result.reason)
+                    _messages.tryEmit(appContext.getString(R.string.sub_sync_failed, result.reason))
                 }
             }
         }

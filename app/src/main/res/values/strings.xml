@@ -45,6 +45,8 @@
     <string name="sub_last_updated">Updated %1$s</string>
     <string name="sub_manage">Manage Subscriptions</string>
     <string name="sub_delete">Delete</string>
+    <string name="sub_sync_success">Synced %1$d servers</string>
+    <string name="sub_sync_failed">Subscription update failed: %1$s</string>
 
     <!-- Server Sheet -->
     <string name="servers_title">Servers</string>

@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BatteryAlert
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -231,16 +232,18 @@ fun HomeScreen(
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = displayedServer?.flagEmoji ?: "\uD83C\uDF10",
-                    fontSize = 24.sp
+                Icon(
+                    imageVector = Icons.Rounded.Dns,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(24.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     val primaryTitle = when {
                         settings.autoSelectBestServer && !vpnState.isTunnelActive ->
                             stringResource(R.string.servers_auto_best)
-                        displayedServer != null -> displayedServer.cleanName
+                        displayedServer != null -> displayedServer.name
                         else -> stringResource(R.string.servers_empty)
                     }
                     Text(
@@ -253,7 +256,7 @@ fun HomeScreen(
                     val pingVal = if (vpnState.isTunnelActive && vpnState.activePingMs > 0) {
                         vpnState.activePingMs
                     } else {
-                        displayedServer?.latencyMs ?: -1
+                        displayedServer?.latencyMs ?: ServerNodeEntity.LATENCY_UNTESTED
                     }
                     if (pingVal > 0) {
                         Row(
@@ -275,6 +278,23 @@ fun HomeScreen(
                                 text = stringResource(R.string.servers_ping_ms, pingVal),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = dotColor
+                            )
+                        }
+                    } else if (pingVal < 0) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(flowColors.pingBad)
+                            )
+                            Text(
+                                text = stringResource(R.string.servers_ping_timeout),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = flowColors.pingBad
                             )
                         }
                     }
