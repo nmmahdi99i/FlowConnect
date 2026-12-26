@@ -35,13 +35,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import java.util.Locale
 
@@ -49,25 +51,39 @@ class FlowVpnService : VpnService() {
 
     companion object {
         const val ACTION_START = "com.flowconnect.vpn.action.START"
-        const val ACTION_STOP = "com.flowconnect.vpn.action.STOP"
+        const val ACTION_DISCONNECT = "com.flowconnect.vpn.action.DISCONNECT"
+        const val ACTION_STOP = "com.flowconnect.vpn.action.STOP" // Backward-compatible alias
         const val ACTION_SWITCH_SERVER = "com.flowconnect.vpn.action.SWITCH_SERVER"
         const val ACTION_NEXT_SERVER = "com.flowconnect.vpn.action.NEXT_SERVER"
         const val ACTION_HOT_RELOAD = "com.flowconnect.vpn.action.HOT_RELOAD"
         const val EXTRA_SERVER_ID = "extra_server_id"
 
+        private const val REQ_OPEN_APP = 100
+        private const val REQ_NEXT_SERVER = 101
+        private const val REQ_DISCONNECT = 102
         private const val SMART_REBALANCE_INTERVAL_MS = 180_000L
+
+        @Volatile
+        internal var activeInstance: FlowVpnService? = null
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val coreMutex = Mutex()
+    private val tunLock = Any()
 
     private lateinit var directClient: DirectNetworkClient
     private lateinit var subManager: SubscriptionFallbackManager
     private lateinit var delayTester: RealDelayTester
     private lateinit var xrayCore: XrayCoreController
+    private lateinit var stateMachine: VpnStateMachine
 
+    @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
+
+    @Volatile
     private var activeNode: ServerNodeEntity? = null
+
+    @Volatile
+    private var isForegroundActive = false
 
     private var watchdogJob: Job? = null
     private var trafficJob: Job? = null
@@ -79,15 +95,14 @@ class FlowVpnService : VpnService() {
             val updatedSubId = intent.getLongExtra(UpdaterEvents.EXTRA_SUBSCRIPTION_ID, -1L)
             val forceReload = intent.getBooleanExtra(UpdaterEvents.EXTRA_FORCE_HOT_RELOAD, false)
             if (VpnRuntimeState.current.isTunnelActive) {
-                serviceScope.launch {
-                    handleSubscriptionUpdatedWhileConnected(updatedSubId, forceReload)
-                }
+                handleSubscriptionUpdatedWhileConnected(updatedSubId, forceReload)
             }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         directClient = DirectNetworkClient(this)
         subManager = SubscriptionFallbackManager(this)
         delayTester = RealDelayTester(this)
@@ -96,6 +111,41 @@ class FlowVpnService : VpnService() {
             onProtectSocket = { fd -> protect(fd) },
             onCoreShutdown = {
                 LogBus.info("VpnService", "Xray core reported shutdown")
+            }
+        )
+
+        stateMachine = VpnStateMachine(
+            scope = serviceScope,
+            connectTimeoutMs = AppConfig.CONNECT_TIMEOUT_MS,
+            coreStopTimeoutMs = AppConfig.CORE_STOP_TIMEOUT_MS,
+            onStateChanged = { snap ->
+                syncSnapshotToRuntime(snap)
+            },
+            closeTunImmediate = {
+                closeTun()
+            },
+            stopCoreBlocking = {
+                xrayCore.stopAsync()
+            },
+            onConnectedReady = { server, initialPingMs ->
+                activeNode = server
+                lastRebalanceMillis = System.currentTimeMillis()
+                updateNotification(
+                    title = server.name,
+                    subtitle = if (initialPingMs > 0) {
+                        "${getString(R.string.state_connected)} • ${initialPingMs} ms"
+                    } else {
+                        getString(R.string.state_connected)
+                    }
+                )
+                startLiveWatchdog(stateMachine.currentEpoch())
+                startTrafficMonitor(stateMachine.currentEpoch())
+            },
+            onServiceStopped = {
+                activeNode = null
+                watchdogJob?.cancel()
+                trafficJob?.cancel()
+                stopSelfClean()
             }
         )
 
@@ -108,156 +158,249 @@ class FlowVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val action = intent?.action
+
+        // CRITICAL: Handle DISCONNECT and NEXT_SERVER at the VERY TOP immediately without blocking!
+        if (action == ACTION_DISCONNECT || action == ACTION_STOP) {
+            LogBus.info("VpnService", "Instant disconnect requested (action=$action)")
+            triggerInstantDisconnect()
+            return START_NOT_STICKY
+        }
+
+        if (action == ACTION_NEXT_SERVER) {
+            LogBus.info("VpnService", "Next Server requested")
+            switchToNextServer()
+            return START_NOT_STICKY
+        }
+
+        when (action) {
             ACTION_START -> {
                 val requestedId = intent.getLongExtra(EXTRA_SERVER_ID, -1L)
                 promoteForeground(getString(R.string.state_connecting), "")
-                serviceScope.launch { connectFlow(requestedId) }
+                startConnectFlow(requestedId)
             }
             ACTION_SWITCH_SERVER -> {
                 val targetId = intent.getLongExtra(EXTRA_SERVER_ID, -1L)
+                if (!isForegroundActive) {
+                    promoteForeground(getString(R.string.state_optimizing), "")
+                }
                 if (targetId > 0L) {
-                    serviceScope.launch { switchToServerId(targetId) }
+                    switchToServerId(targetId)
                 }
             }
-            ACTION_NEXT_SERVER -> {
-                serviceScope.launch { switchToNextServer() }
-            }
             ACTION_HOT_RELOAD -> {
-                serviceScope.launch { hotReloadCurrentSettings() }
+                hotReloadCurrentSettings()
             }
-            ACTION_STOP -> {
-                serviceScope.launch { disconnectFlow() }
+            null -> {
+                if (!VpnRuntimeState.current.isTunnelActive) {
+                    stopSelfClean()
+                }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onRevoke() {
-        serviceScope.launch { disconnectFlow() }
+        LogBus.info("VpnService", "VPN permission revoked by system")
+        triggerInstantDisconnect()
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         runCatching { unregisterReceiver(subUpdateReceiver) }
         watchdogJob?.cancel()
         trafficJob?.cancel()
-        xrayCore.stop()
         closeTun()
+        runCatching { xrayCore.stop() }
+        cancelVpnNotification()
         VpnRuntimeState.resetDisconnected()
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private suspend fun connectFlow(requestedServerId: Long) = coreMutex.withLock {
-        val db = FlowConnectApp.instance.database
-        val prefs = FlowConnectApp.instance.preferences
-        val settings = prefs.currentSettings()
+    /**
+     * Guaranteed instant disconnect callable from onStartCommand(), Notification PendingIntent,
+     * Quick Settings Tile, OR in-app button — works even mid-CONNECTING with ZERO deadlock!
+     */
+    fun triggerInstantDisconnect() {
+        watchdogJob?.cancel()
+        watchdogJob = null
+        trafficJob?.cancel()
+        trafficJob = null
+        activeNode = null
+        stateMachine.disconnectNow()
+    }
 
-        VpnRuntimeState.updateState(ConnectionState.CONNECTING)
-        VpnRuntimeState.updateDiagnostic(DiagnosticStatus.NONE)
+    private fun startConnectFlow(requestedServerId: Long) {
+        watchdogJob?.cancel()
+        trafficJob?.cancel()
 
-        // 1. Check physical internet first so we never blame VPN when ISP is offline
-        if (!directClient.hasPhysicalInternet()) {
-            VpnRuntimeState.updateDiagnostic(DiagnosticStatus.NO_PHYSICAL_INTERNET)
-            VpnRuntimeState.resetDisconnected()
-            stopSelfClean()
-            return
-        }
+        stateMachine.startConnect { epoch ->
+            val db = FlowConnectApp.instance.database
+            val prefs = FlowConnectApp.instance.preferences
+            val settings = prefs.currentSettings()
 
-        // 2. Ensure subscription is fresh if today's daily reset window already passed
-        val selectedSub = db.subscriptionDao().getSelected() ?: db.subscriptionDao().getAll().firstOrNull()
-        if (selectedSub != null && selectedSub.autoUpdateEnabled && !selectedSub.primaryUrl.startsWith("manual://")) {
-            val isStale = ExactUpdateScheduler.isStaleAfterDailyReset(
-                lastUpdatedMillis = selectedSub.lastUpdatedMillis,
-                resetHour = settings.dailyResetHour,
-                resetMinute = settings.dailyResetMinute
-            )
-            if (isStale) {
-                VpnRuntimeState.updateState(ConnectionState.UPDATING_SUB)
-                updateNotification(getString(R.string.state_updating_sub), "")
-                subManager.syncSubscription(selectedSub.id, triggeredByResetOrWatchdog = true)
+            // 1. Verify physical internet before establishing TUN
+            if (!directClient.hasPhysicalInternet()) {
+                return@startConnect ConnectOutcome.Failed(
+                    reason = getString(R.string.diag_no_internet),
+                    diagnostic = DiagnosticStatus.NO_PHYSICAL_INTERNET
+                )
             }
+
+            // 2. Pick target server INSTANTLY from DB (NEVER run slow multi-node ping sweeps during connect!)
+            val targetNode = resolveTargetServerInstant(requestedServerId, settings)
+                ?: return@startConnect ConnectOutcome.Failed(
+                    reason = getString(R.string.diag_no_servers),
+                    diagnostic = DiagnosticStatus.NO_SERVERS
+                )
+
+            val selectedSub = db.subscriptionDao().getById(targetNode.subscriptionId)
+            if (selectedSub?.isExpired == true) {
+                VpnRuntimeState.updateDiagnostic(DiagnosticStatus.SUBSCRIPTION_EXPIRED)
+            }
+
+            updateNotification(
+                title = targetNode.name,
+                subtitle = getString(R.string.state_connecting)
+            )
+
+            // 3. Establish Android TUN + start Xray core with duplicated FD ownership
+            val started = establishTunAndStartCore(targetNode, settings)
+            if (!started) {
+                val err = xrayCore.lastStartError ?: "Failed to initialize Xray tunnel"
+                return@startConnect ConnectOutcome.Failed(reason = err)
+            }
+
+            if (stateMachine.currentEpoch() != epoch) {
+                return@startConnect ConnectOutcome.Failed("Cancelled")
+            }
+
+            // 4. Verify real end-to-end connectivity within the strict 12s budget
+            val pingMs = probeTunnelLatency(timeoutMs = AppConfig.CONNECT_PROBE_TIMEOUT_MS)
+            if (stateMachine.currentEpoch() != epoch) {
+                return@startConnect ConnectOutcome.Failed("Cancelled")
+            }
+
+            if (pingMs <= 0) {
+                // If subscription is stale past daily reset, kick off background direct refresh with backoff
+                if (selectedSub != null &&
+                    selectedSub.autoUpdateEnabled &&
+                    !selectedSub.primaryUrl.startsWith("manual://") &&
+                    ExactUpdateScheduler.isStaleAfterDailyReset(
+                        lastUpdatedMillis = selectedSub.lastUpdatedMillis,
+                        resetHour = settings.dailyResetHour,
+                        resetMinute = settings.dailyResetMinute
+                    )
+                ) {
+                    FlowConnectApp.instance.autoRefreshManager.triggerRefreshWithBackoff(
+                        subscriptionId = selectedSub.id,
+                        triggeredByResetOrWatchdog = true
+                    )
+                }
+                return@startConnect ConnectOutcome.Failed(
+                    reason = "Server '${targetNode.name}' did not respond (connectivity check failed)"
+                )
+            }
+
+            // Save active server & latency cleanly
+            db.serverNodeDao().updateLatency(targetNode.id, pingMs)
+            prefs.setActiveServer(
+                serverId = targetNode.id,
+                autoBest = settings.autoSelectBestServer && requestedServerId <= 0L
+            )
+
+            // If subscription was stale after daily reset, refresh quietly in background AFTER connecting
+            if (selectedSub != null &&
+                selectedSub.autoUpdateEnabled &&
+                !selectedSub.primaryUrl.startsWith("manual://") &&
+                ExactUpdateScheduler.isStaleAfterDailyReset(
+                    lastUpdatedMillis = selectedSub.lastUpdatedMillis,
+                    resetHour = settings.dailyResetHour,
+                    resetMinute = settings.dailyResetMinute
+                )
+            ) {
+                FlowConnectApp.instance.autoRefreshManager.triggerRefreshWithBackoff(
+                    subscriptionId = selectedSub.id,
+                    triggeredByResetOrWatchdog = true
+                )
+            }
+
+            ConnectOutcome.Connected(
+                server = targetNode.copy(latencyMs = pingMs),
+                initialPingMs = pingMs
+            )
         }
-
-        val refreshedSub = selectedSub?.let { db.subscriptionDao().getById(it.id) }
-        if (refreshedSub?.isExpired == true) {
-            VpnRuntimeState.updateDiagnostic(DiagnosticStatus.SUBSCRIPTION_EXPIRED)
-        }
-
-        // 3. Pick target server
-        val targetNode = resolveTargetServer(requestedServerId, settings)
-        if (targetNode == null) {
-            VpnRuntimeState.updateDiagnostic(DiagnosticStatus.NO_SERVERS)
-            VpnRuntimeState.resetDisconnected()
-            stopSelfClean()
-            return
-        }
-
-        // 4. Establish TUN + start Xray core
-        val started = establishTunAndStartCore(targetNode, settings)
-        if (!started) {
-            VpnRuntimeState.resetDisconnected()
-            stopSelfClean()
-            return
-        }
-
-        activeNode = targetNode
-        prefs.setActiveServer(targetNode.id, autoBest = settings.autoSelectBestServer && requestedServerId <= 0L)
-        VpnRuntimeState.updateActiveServer(targetNode)
-        VpnRuntimeState.updateState(ConnectionState.CONNECTED)
-        lastRebalanceMillis = System.currentTimeMillis()
-        updateNotification(
-            title = targetNode.name,
-            subtitle = getString(R.string.state_connected)
-        )
-
-        startLiveWatchdog()
-        startTrafficMonitor()
     }
 
     /**
-     * Hot-reloads Xray core onto [newNode] WITHOUT tearing down the Android TUN interface,
-     * showing a calm "Optimizing route..." state instead of flashing Disconnected.
+     * Hot-reloads Xray core onto [newNode] WITHOUT tearing down Android's TUN interface.
+     * Uses `ParcelFileDescriptor.dup().detachFd()` so Xray cleanly closes only its duplicate FD
+     * while [tunInterface] remains alive with zero VPN drop and zero EBADF/fdsan risk!
      */
-    private suspend fun hotSwapToNode(newNode: ServerNodeEntity, settings: UserSettings): Boolean {
-        VpnRuntimeState.updateState(ConnectionState.OPTIMIZING)
+    private suspend fun hotSwapToNode(
+        newNode: ServerNodeEntity,
+        settings: UserSettings,
+        expectedEpoch: Long
+    ): Boolean {
+        if (stateMachine.currentEpoch() != expectedEpoch) return false
+
+        stateMachine.updateTransientState(ConnectionState.OPTIMIZING, expectedEpoch = expectedEpoch)
         updateNotification(
             title = newNode.name,
             subtitle = getString(R.string.state_optimizing)
         )
 
-        val currentTunFd = tunInterface?.fd
-        var ok = false
-        if (currentTunFd != null) {
-            val configJson = runCatching {
-                XrayConfigGenerator.generate(this, newNode, settings)
-            }.getOrElse {
-                LogBus.error("VpnService", "Config build failed for ${newNode.name}: ${it.message}")
-                return false
-            }
-            ok = xrayCore.start(configJson, currentTunFd)
+        val configJson = runCatching {
+            XrayConfigGenerator.generate(this, newNode, settings)
+        }.getOrElse {
+            LogBus.error("VpnService", "Config build failed for ${newNode.name}: ${it.message}")
+            return false
         }
-        if (!ok) {
+
+        // Stop previous Xray instance cleanly within 2s (closing its dup fd, keeping tunInterface alive)
+        withTimeoutOrNull(AppConfig.CORE_STOP_TIMEOUT_MS) {
+            xrayCore.stopAsync()
+        }
+
+        if (stateMachine.currentEpoch() != expectedEpoch) return false
+
+        var ok = false
+        val dupFd = dupTunFdForCore()
+        if (dupFd != null) {
+            ok = withTimeoutOrNull(6_000L) {
+                xrayCore.startAsync(configJson, dupFd)
+            } ?: false
+        }
+
+        if (!ok && stateMachine.currentEpoch() == expectedEpoch) {
             LogBus.info("VpnService", "Re-establishing TUN interface for ${newNode.name}")
             ok = establishTunAndStartCore(newNode, settings)
         }
-        if (ok) {
+
+        if (ok && stateMachine.currentEpoch() == expectedEpoch) {
             activeNode = newNode
-            FlowConnectApp.instance.preferences.setActiveServer(newNode.id, autoBest = settings.autoSelectBestServer)
-            VpnRuntimeState.updateActiveServer(newNode)
-            VpnRuntimeState.updateDiagnostic(DiagnosticStatus.NONE)
-            VpnRuntimeState.updateState(ConnectionState.CONNECTED)
+            FlowConnectApp.instance.preferences.setActiveServer(
+                serverId = newNode.id,
+                autoBest = settings.autoSelectBestServer
+            )
+            stateMachine.markConnected(newNode, newNode.latencyMs, expectedEpoch)
             updateNotification(
                 title = newNode.name,
                 subtitle = getString(R.string.state_connected)
             )
-            LogBus.info("VpnService", "Hot-swapped tunnel to ${newNode.name}")
+            LogBus.info("VpnService", "Hot-swapped tunnel to '${newNode.name}'")
         }
         return ok
     }
 
-    private fun establishTunAndStartCore(node: ServerNodeEntity, settings: UserSettings): Boolean {
+    private suspend fun establishTunAndStartCore(
+        node: ServerNodeEntity,
+        settings: UserSettings
+    ): Boolean {
         runCatching { XrayCoreController.ensureCoreEnvInitialized(this) }
             .onFailure {
                 LogBus.error("VpnService", "Failed to init Xray core env: ${it.message}")
@@ -267,13 +410,16 @@ class FlowVpnService : VpnService() {
         val configJson = runCatching {
             XrayConfigGenerator.generate(this, node, settings)
         }.getOrElse {
-            LogBus.error("VpnService", "Failed to build Xray JSON for ${node.name}: ${it.message}")
+            LogBus.error("VpnService", "Failed to build Xray JSON for '${node.name}': ${it.message}")
             return false
         }
 
-        // Stop any running core before closing old TUN fd
-        xrayCore.stop()
+        // Stop any prior Xray instance cleanly and tear down old TUN
+        withTimeoutOrNull(AppConfig.CORE_STOP_TIMEOUT_MS) {
+            xrayCore.stopAsync()
+        }
         closeTun()
+
         val builder = Builder()
             .setSession(AppConfig.APP_NAME)
             .setMtu(AppConfig.TUN_MTU)
@@ -287,16 +433,26 @@ class FlowVpnService : VpnService() {
 
         applySplitTunneling(builder, settings)
 
-        tunInterface = runCatching { builder.establish() }.getOrElse {
+        val established = runCatching { builder.establish() }.getOrElse {
             LogBus.error("VpnService", "VpnService.Builder.establish() threw: ${it.message}")
             null
         }
-        val tunFd = tunInterface?.fd ?: run {
-            LogBus.error("VpnService", "VpnService.Builder.establish() returned null")
+        if (established == null) {
+            LogBus.error("VpnService", "VpnService.Builder.establish() returned null (VPN permission missing?)")
             return false
         }
 
-        val coreStarted = xrayCore.start(configJson, tunFd)
+        synchronized(tunLock) {
+            tunInterface = established
+        }
+
+        val dupFd = dupTunFdForCore()
+        if (dupFd == null) {
+            closeTun()
+            return false
+        }
+
+        val coreStarted = xrayCore.startAsync(configJson, dupFd)
         if (!coreStarted) {
             LogBus.error("VpnService", "Xray core failed to start: ${xrayCore.lastStartError ?: "unknown error"}")
             closeTun()
@@ -305,10 +461,23 @@ class FlowVpnService : VpnService() {
         return true
     }
 
+    /**
+     * Duplicates the TUN ParcelFileDescriptor and detaches the duplicate fd for Xray's exclusive ownership.
+     * Prevents EBADF on hot-reload and Android 10+ fdsan double-close aborts.
+     */
+    private fun dupTunFdForCore(): Int? {
+        val pfd = synchronized(tunLock) { tunInterface } ?: return null
+        return runCatching {
+            ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
+        }.onFailure {
+            LogBus.error("VpnService", "Failed to duplicate TUN fd: ${it.message}")
+        }.getOrNull()
+    }
+
     private fun applySplitTunneling(builder: Builder, settings: UserSettings) {
         when (settings.splitTunnelMode) {
             SplitTunnelMode.DISABLED -> {
-                // Always disallow FlowConnect itself so DirectNetworkClient & Xray sockets bypass TUN
+                // ALWAYS disallow FlowConnect itself to prevent VPN routing loops
                 runCatching { builder.addDisallowedApplication(packageName) }
             }
             SplitTunnelMode.BYPASS_LIST -> {
@@ -332,62 +501,80 @@ class FlowVpnService : VpnService() {
         }
     }
 
-    private suspend fun switchToServerId(serverId: Long) {
+    private fun switchToServerId(serverId: Long) {
         if (!VpnRuntimeState.current.isTunnelActive) {
-            connectFlow(serverId)
+            startConnectFlow(serverId)
             return
         }
-        coreMutex.withLock {
-            if (!VpnRuntimeState.current.isTunnelActive) return
+        stateMachine.launchTunnelOperation(ConnectionState.OPTIMIZING) { epoch ->
             val db = FlowConnectApp.instance.database
-            val node = db.serverNodeDao().getById(serverId) ?: return
+            val node = db.serverNodeDao().getById(serverId) ?: return@launchTunnelOperation
             val settings = FlowConnectApp.instance.preferences.currentSettings()
-            hotSwapToNode(node, settings)
+            val ok = hotSwapToNode(node, settings, epoch)
+            if (!ok && stateMachine.currentEpoch() == epoch) {
+                activeNode?.let { stateMachine.markConnected(it, it.latencyMs, epoch) }
+            }
         }
     }
 
-    private suspend fun switchToNextServer() = coreMutex.withLock {
-        val current = activeNode ?: return
-        val db = FlowConnectApp.instance.database
-        val nodes = db.serverNodeDao().getBySubscription(current.subscriptionId)
-        val next = AutoSwitchEngine.pickNextNode(nodes, current.id) ?: return
-        val settings = FlowConnectApp.instance.preferences.currentSettings()
-        if (next.id != current.id) {
-            hotSwapToNode(next, settings)
-        }
-    }
-
-    private suspend fun hotReloadCurrentSettings() = coreMutex.withLock {
+    private fun switchToNextServer() {
         if (!VpnRuntimeState.current.isTunnelActive) return
-        val node = activeNode ?: return
-        val settings = FlowConnectApp.instance.preferences.currentSettings()
-        VpnRuntimeState.updateState(ConnectionState.OPTIMIZING)
-        val ok = establishTunAndStartCore(node, settings)
-        if (ok) {
-            VpnRuntimeState.updateState(ConnectionState.CONNECTED)
-        } else {
-            disconnectFlowInternal()
+        stateMachine.launchTunnelOperation(ConnectionState.OPTIMIZING) { epoch ->
+            val current = activeNode ?: return@launchTunnelOperation
+            val db = FlowConnectApp.instance.database
+            val nodes = db.serverNodeDao().getBySubscription(current.subscriptionId)
+            val next = AutoSwitchEngine.pickNextNode(nodes, current.id) ?: return@launchTunnelOperation
+            val settings = FlowConnectApp.instance.preferences.currentSettings()
+            if (next.id != current.id) {
+                val ok = hotSwapToNode(next, settings, epoch)
+                if (!ok && stateMachine.currentEpoch() == epoch) {
+                    stateMachine.markConnected(current, current.latencyMs, epoch)
+                }
+            } else if (stateMachine.currentEpoch() == epoch) {
+                stateMachine.markConnected(current, current.latencyMs, epoch)
+            }
+        }
+    }
+
+    private fun hotReloadCurrentSettings() {
+        if (!VpnRuntimeState.current.isTunnelActive) return
+        stateMachine.launchTunnelOperation(ConnectionState.RECONNECTING) { epoch ->
+            val node = activeNode ?: return@launchTunnelOperation
+            val settings = FlowConnectApp.instance.preferences.currentSettings()
+            updateNotification(node.name, getString(R.string.state_reconnecting))
+            val ok = establishTunAndStartCore(node, settings)
+            if (stateMachine.currentEpoch() != epoch) return@launchTunnelOperation
+            if (ok) {
+                stateMachine.markConnected(node, node.latencyMs, epoch)
+                updateNotification(node.name, getString(R.string.state_connected))
+            } else {
+                triggerInstantDisconnect()
+            }
         }
     }
 
     /**
      * Live Watchdog:
-     * Continuously checks real internet reachability through the local Xray proxy.
-     * On dead tunnel (e.g. 04:30 AM subscription reset):
-     * 1. Verifies physical internet is up (otherwise displays clear ISP offline diagnostic).
-     * 2. Directly fetches fresh subscription over physical network (outside dead TUN).
-     * 3. Tests fresh nodes & hot-reloads Xray onto the fastest healthy node seamlessly.
+     * Continuously monitors real connectivity through the running Xray tunnel.
+     * On dead tunnel (e.g. 04:30 AM daily server rotation):
+     * 1. Verifies physical internet is up (distinguishes ISP outage from dead VPN).
+     * 2. Directly fetches fresh subscription over physical network (Socket + DNS bypass).
+     * 3. On failure, hands off cleanly to SubscriptionAutoRefreshManager's exact
+     *    10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 300s cooldown -> 10... backoff engine!
+     * 4. On success, tests fresh servers and seamlessly Hot-Reloads Xray without disconnecting!
      */
-    private fun startLiveWatchdog() {
+    private fun startLiveWatchdog(epoch: Long) {
         watchdogJob?.cancel()
         watchdogJob = serviceScope.launch {
             var consecutiveFailures = 0
 
-            while (isActive && VpnRuntimeState.current.isTunnelActive) {
+            while (isActive && stateMachine.currentEpoch() == epoch && VpnRuntimeState.current.isTunnelActive) {
                 delay(AppConfig.WATCHDOG_INTERVAL_MS)
-                if (!VpnRuntimeState.current.isTunnelActive) break
+                if (stateMachine.currentEpoch() != epoch || !VpnRuntimeState.current.isTunnelActive) break
 
-                val tunnelPing = probeTunnelLatency()
+                val tunnelPing = probeTunnelLatency(timeoutMs = 5_000L)
+                if (stateMachine.currentEpoch() != epoch) break
+
                 if (tunnelPing > 0) {
                     consecutiveFailures = 0
                     VpnRuntimeState.updateActivePing(tunnelPing)
@@ -403,25 +590,30 @@ class FlowVpnService : VpnService() {
                         (now - lastRebalanceMillis) >= SMART_REBALANCE_INTERVAL_MS
                     ) {
                         lastRebalanceMillis = now
-                        maybeRebalanceFastest(settings)
+                        maybeRebalanceFastest(settings, epoch)
                     }
                 } else {
                     consecutiveFailures++
-                    LogBus.error("Watchdog", "Tunnel health probe failed ($consecutiveFailures/${AppConfig.WATCHDOG_FAILURE_THRESHOLD})")
+                    LogBus.error(
+                        "Watchdog",
+                        "Tunnel health probe failed ($consecutiveFailures/${AppConfig.WATCHDOG_FAILURE_THRESHOLD})"
+                    )
 
                     if (consecutiveFailures >= AppConfig.WATCHDOG_FAILURE_THRESHOLD) {
                         consecutiveFailures = 0
-                        handleDeadTunnelRecovery()
+                        handleDeadTunnelRecovery(epoch)
                     }
                 }
             }
         }
     }
 
-    private suspend fun handleDeadTunnelRecovery() = coreMutex.withLock {
-        if (!VpnRuntimeState.current.isTunnelActive) return
+    private suspend fun handleDeadTunnelRecovery(epoch: Long) {
+        if (stateMachine.currentEpoch() != epoch || !VpnRuntimeState.current.isTunnelActive) return
 
         val physicalOnline = directClient.probePhysicalInternet()
+        if (stateMachine.currentEpoch() != epoch) return
+
         if (!physicalOnline) {
             LogBus.info("Watchdog", "Physical internet is offline — pausing server failover")
             VpnRuntimeState.updateDiagnostic(DiagnosticStatus.NO_PHYSICAL_INTERNET)
@@ -437,8 +629,11 @@ class FlowVpnService : VpnService() {
             ?: return
 
         // Step 1: Refresh subscription DIRECTLY over physical network (bypasses dead tunnel!)
-        VpnRuntimeState.updateState(ConnectionState.UPDATING_SUB)
-        VpnRuntimeState.updateDiagnostic(DiagnosticStatus.TUNNEL_RESET_REFRESHING)
+        stateMachine.updateTransientState(
+            state = ConnectionState.UPDATING_SUB,
+            diagnostic = DiagnosticStatus.TUNNEL_RESET_REFRESHING,
+            expectedEpoch = epoch
+        )
         updateNotification(
             title = getString(R.string.app_name),
             subtitle = getString(R.string.state_updating_sub)
@@ -446,15 +641,30 @@ class FlowVpnService : VpnService() {
 
         val sub = db.subscriptionDao().getById(subId)
         if (sub != null && sub.autoUpdateEnabled && !sub.primaryUrl.startsWith("manual://")) {
-            val syncRes = subManager.syncSubscription(subId, triggeredByResetOrWatchdog = true)
-            if (syncRes is SyncResult.Success && syncRes.subscription.isExpired) {
-                VpnRuntimeState.updateDiagnostic(DiagnosticStatus.SUBSCRIPTION_EXPIRED)
+            when (val syncRes = subManager.syncSubscription(subId, triggeredByResetOrWatchdog = true)) {
+                is SyncResult.Success -> {
+                    if (syncRes.subscription.isExpired) {
+                        VpnRuntimeState.updateDiagnostic(DiagnosticStatus.SUBSCRIPTION_EXPIRED)
+                    }
+                }
+                is SyncResult.Failure -> {
+                    // Hand off immediately to exact 10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 300s -> 10... retry loop!
+                    FlowConnectApp.instance.autoRefreshManager.scheduleRetryAfterInitialFailure(
+                        subscriptionId = subId,
+                        initialError = syncRes.reason,
+                        triggeredByResetOrWatchdog = true
+                    )
+                }
             }
         }
 
-        // Step 2: Re-test fresh nodes and pick best healthy replacement
-        VpnRuntimeState.updateState(ConnectionState.OPTIMIZING)
+        if (stateMachine.currentEpoch() != epoch) return
+
+        // Step 2: Re-test available nodes and hot-reload onto best healthy replacement
+        stateMachine.updateTransientState(ConnectionState.RECONNECTING, expectedEpoch = epoch)
         val testedNodes = delayTester.testSubscriptionNodes(subId, settings)
+        if (stateMachine.currentEpoch() != epoch) return
+
         val decision = AutoSwitchEngine.evaluate(
             nodes = testedNodes,
             currentNodeId = current?.id ?: -1L,
@@ -463,48 +673,67 @@ class FlowVpnService : VpnService() {
         )
 
         val target = decision.targetNode
-        if (target != null) {
-            val swapped = hotSwapToNode(target, settings)
-            if (!swapped) {
-                LogBus.error("Watchdog", "Hot-swap failed during recovery")
-                VpnRuntimeState.updateState(ConnectionState.CONNECTED)
+        if (target != null && target.isHealthy) {
+            val swapped = hotSwapToNode(target, settings, epoch)
+            if (!swapped && stateMachine.currentEpoch() == epoch) {
+                LogBus.error("Watchdog", "Hot-swap failed during dead-tunnel recovery")
+                stateMachine.updateTransientState(ConnectionState.RECONNECTING, expectedEpoch = epoch)
             }
-        } else {
-            VpnRuntimeState.updateDiagnostic(DiagnosticStatus.NO_SERVERS)
-            VpnRuntimeState.updateState(ConnectionState.CONNECTED)
+        } else if (stateMachine.currentEpoch() == epoch) {
+            LogBus.error("Watchdog", "No healthy server yet — awaiting auto-refresh retry cycle")
+            stateMachine.updateTransientState(
+                state = ConnectionState.RECONNECTING,
+                diagnostic = DiagnosticStatus.TUNNEL_RESET_REFRESHING,
+                expectedEpoch = epoch
+            )
         }
     }
 
-    private suspend fun handleSubscriptionUpdatedWhileConnected(
+    private fun handleSubscriptionUpdatedWhileConnected(
         updatedSubId: Long,
         forceReload: Boolean
-    ) = coreMutex.withLock {
-        val current = activeNode ?: return
-        if (updatedSubId != current.subscriptionId) return
+    ) {
+        stateMachine.launchTunnelOperation { epoch ->
+            val current = activeNode ?: return@launchTunnelOperation
+            if (updatedSubId != current.subscriptionId) return@launchTunnelOperation
 
-        val db = FlowConnectApp.instance.database
-        val settings = FlowConnectApp.instance.preferences.currentSettings()
-        val freshNodes = db.serverNodeDao().getBySubscription(updatedSubId)
-        val stillExists = freshNodes.any { it.rawUri == current.rawUri }
+            val db = FlowConnectApp.instance.database
+            val settings = FlowConnectApp.instance.preferences.currentSettings()
+            val freshNodes = db.serverNodeDao().getBySubscription(updatedSubId)
+            if (freshNodes.isEmpty()) return@launchTunnelOperation
 
-        if (!stillExists || forceReload) {
-            LogBus.info("VpnService", "Subscription updated in background — evaluating seamless hot-reload")
-            val tested = delayTester.testSubscriptionNodes(updatedSubId, settings)
-            val decision = AutoSwitchEngine.evaluate(
-                nodes = tested,
-                currentNodeId = current.id,
-                mode = settings.switchMode,
-                forceFailover = !stillExists
-            )
-            if (decision.shouldSwitch && decision.targetNode != null) {
-                hotSwapToNode(decision.targetNode, settings)
+            val stillExists = freshNodes.any { it.rawUri == current.rawUri }
+            val tunnelHealthy = if (stillExists && !forceReload) {
+                probeTunnelLatency(timeoutMs = 3_500L) > 0
+            } else {
+                false
+            }
+
+            if (stateMachine.currentEpoch() != epoch) return@launchTunnelOperation
+
+            if (!stillExists || !tunnelHealthy || forceReload) {
+                LogBus.info("VpnService", "Subscription refreshed while connected — evaluating seamless hot-reload")
+                val tested = delayTester.testSubscriptionNodes(updatedSubId, settings)
+                if (stateMachine.currentEpoch() != epoch) return@launchTunnelOperation
+
+                val decision = AutoSwitchEngine.evaluate(
+                    nodes = tested,
+                    currentNodeId = current.id,
+                    mode = if (!stillExists || !tunnelHealthy) SwitchMode.AUTO_FASTEST else settings.switchMode,
+                    forceFailover = !stillExists || !tunnelHealthy
+                )
+                if (decision.shouldSwitch && decision.targetNode != null) {
+                    hotSwapToNode(decision.targetNode, settings, epoch)
+                }
             }
         }
     }
 
-    private suspend fun maybeRebalanceFastest(settings: UserSettings) = coreMutex.withLock {
+    private suspend fun maybeRebalanceFastest(settings: UserSettings, epoch: Long) {
         val current = activeNode ?: return
         val tested = delayTester.testSubscriptionNodes(current.subscriptionId, settings)
+        if (stateMachine.currentEpoch() != epoch) return
+
         val decision = AutoSwitchEngine.evaluate(
             nodes = tested,
             currentNodeId = current.id,
@@ -512,36 +741,60 @@ class FlowVpnService : VpnService() {
             forceFailover = false
         )
         if (decision.shouldSwitch && decision.targetNode != null) {
-            hotSwapToNode(decision.targetNode, settings)
+            hotSwapToNode(decision.targetNode, settings, epoch)
         }
     }
 
-    private suspend fun probeTunnelLatency(): Int = withContext(Dispatchers.IO) {
-        val probeUrls = listOf(AppConfig.HEALTH_CHECK_URL, AppConfig.FALLBACK_HEALTH_CHECK_URL)
-        // 1. Prefer native in-core delay probe through the active Xray instance
-        for (url in probeUrls) {
-            val coreMs = xrayCore.measureActiveDelay(url)
-            if (coreMs > 0) return@withContext coreMs
-        }
-        // 2. Fallback: HTTP 204 through local Xray HTTP inbound (127.0.0.1:10809)
-        val proxyClient = directClient.buildLocalProxyClient(connectTimeoutSec = 6, readTimeoutSec = 6)
-        for (url in probeUrls) {
-            try {
-                val start = SystemClock.elapsedRealtime()
-                val req = Request.Builder().url(url).get().build()
-                proxyClient.newCall(req).execute().use { resp ->
-                    if (resp.code in 200..399) {
-                        return@withContext (SystemClock.elapsedRealtime() - start).toInt().coerceAtLeast(1)
+    /**
+     * Races primary & fallback 204 health URLs in parallel through the active Xray instance
+     * (bounded cleanly by [timeoutMs] so it NEVER blocks Connect or Disconnect).
+     */
+    private suspend fun probeTunnelLatency(timeoutMs: Long = AppConfig.CONNECT_PROBE_TIMEOUT_MS): Int =
+        withContext(Dispatchers.IO) {
+            val nativeMs = withTimeoutOrNull(timeoutMs) {
+                coroutineScope {
+                    val primary = async { xrayCore.measureActiveDelayAsync(AppConfig.HEALTH_CHECK_URL) }
+                    val fallback = async { xrayCore.measureActiveDelayAsync(AppConfig.FALLBACK_HEALTH_CHECK_URL) }
+
+                    val first = select<Int> {
+                        primary.onAwait { it }
+                        fallback.onAwait { it }
                     }
+                    if (first > 0) {
+                        primary.cancel()
+                        fallback.cancel()
+                        return@coroutineScope first
+                    }
+                    val second = if (primary.isCompleted) fallback.await() else primary.await()
+                    if (second > 0) second else -1
                 }
-            } catch (_: Throwable) {
-                // Try fallback URL
-            }
-        }
-        -1
-    }
+            } ?: -1
 
-    private fun startTrafficMonitor() {
+            if (nativeMs > 0) return@withContext nativeMs
+
+            // Fallback: quick HTTP 204 via local Xray HTTP inbound (127.0.0.1:10809)
+            val remainingSec = ((timeoutMs / 1000L).coerceIn(2L, 4L))
+            val proxyClient = directClient.buildLocalProxyClient(
+                connectTimeoutSec = remainingSec,
+                readTimeoutSec = remainingSec
+            )
+            for (url in listOf(AppConfig.HEALTH_CHECK_URL, AppConfig.FALLBACK_HEALTH_CHECK_URL)) {
+                try {
+                    val start = SystemClock.elapsedRealtime()
+                    val req = Request.Builder().url(url).get().build()
+                    proxyClient.newCall(req).execute().use { resp ->
+                        if (resp.code in 200..399) {
+                            return@withContext (SystemClock.elapsedRealtime() - start).toInt().coerceAtLeast(1)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Try fallback
+                }
+            }
+            -1
+        }
+
+    private fun startTrafficMonitor(epoch: Long) {
         trafficJob?.cancel()
         trafficJob = serviceScope.launch {
             var prevRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
@@ -549,8 +802,10 @@ class FlowVpnService : VpnService() {
             var totalRx = 0L
             var totalTx = 0L
 
-            while (isActive && VpnRuntimeState.current.isTunnelActive) {
+            while (isActive && stateMachine.currentEpoch() == epoch && VpnRuntimeState.current.isTunnelActive) {
                 delay(1000L)
+                if (stateMachine.currentEpoch() != epoch) break
+
                 val coreDown = xrayCore.queryStats("proxy", "downlink")
                 val coreUp = xrayCore.queryStats("proxy", "uplink")
 
@@ -585,7 +840,10 @@ class FlowVpnService : VpnService() {
         }
     }
 
-    private suspend fun resolveTargetServer(
+    /**
+     * Instant server resolution from Room (zero network I/O, zero multi-node ping sweeps!).
+     */
+    private suspend fun resolveTargetServerInstant(
         requestedServerId: Long,
         settings: UserSettings
     ): ServerNodeEntity? {
@@ -604,85 +862,106 @@ class FlowVpnService : VpnService() {
             nodes.firstOrNull { it.id == settings.activeServerId }?.let { return it }
         }
 
-        // Prefer already-known healthy fastest server; otherwise test first if none tested
-        val healthy = nodes.filter { it.isHealthy }.minByOrNull { it.latencyMs }
-        if (healthy != null) return healthy
+        return nodes.filter { it.isHealthy }.minByOrNull { it.latencyMs }
+            ?: nodes.firstOrNull { it.latencyMs == ServerNodeEntity.LATENCY_UNTESTED }
+            ?: nodes.firstOrNull()
+    }
 
-        if (sub != null && nodes.size > 1) {
-            val tested = delayTester.testSubscriptionNodes(sub.id, settings)
-            return tested.firstOrNull { it.isHealthy } ?: tested.firstOrNull()
+    private fun syncSnapshotToRuntime(snap: VpnStatusSnapshot) {
+        when (snap.connectionState) {
+            ConnectionState.DISCONNECTED -> {
+                VpnRuntimeState.resetDisconnected(
+                    diagnostic = snap.diagnosticStatus,
+                    errorMessage = snap.errorMessage
+                )
+            }
+            else -> {
+                VpnRuntimeState.updateState(snap.connectionState, snap.errorMessage)
+                VpnRuntimeState.updateDiagnostic(snap.diagnosticStatus, snap.errorMessage)
+                if (snap.activeServer != null) {
+                    VpnRuntimeState.updateActiveServer(snap.activeServer)
+                }
+                if (snap.activePingMs > 0) {
+                    VpnRuntimeState.updateActivePing(snap.activePingMs)
+                }
+            }
         }
-
-        return nodes.firstOrNull()
-    }
-
-    private suspend fun disconnectFlow() = coreMutex.withLock {
-        disconnectFlowInternal()
-    }
-
-    private fun disconnectFlowInternal() {
-        VpnRuntimeState.updateState(ConnectionState.DISCONNECTING)
-        watchdogJob?.cancel()
-        trafficJob?.cancel()
-        xrayCore.stop()
-        closeTun()
-        activeNode = null
-        VpnRuntimeState.resetDisconnected()
-        stopSelfClean()
-    }
-
-    private fun stopSelfClean() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
-        stopSelf()
     }
 
     private fun closeTun() {
-        runCatching { tunInterface?.close() }
-        tunInterface = null
+        val pfd = synchronized(tunLock) {
+            tunInterface.also { tunInterface = null }
+        }
+        runCatching { pfd?.close() }
+    }
+
+    private fun stopSelfClean() {
+        isForegroundActive = false
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+        cancelVpnNotification()
+        stopSelf()
+    }
+
+    private fun cancelVpnNotification() {
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.cancel(AppConfig.NOTIF_VPN_ID)
+        }
     }
 
     private fun promoteForeground(title: String, subtitle: String) {
         val notification = buildNotification(title, subtitle)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                AppConfig.NOTIF_VPN_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(AppConfig.NOTIF_VPN_ID, notification)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    AppConfig.NOTIF_VPN_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(AppConfig.NOTIF_VPN_ID, notification)
+            }
+            isForegroundActive = true
+        }.onFailure {
+            LogBus.error("VpnService", "startForeground warning: ${it.message}")
         }
     }
 
     private fun updateNotification(title: String, subtitle: String) {
+        if (!isForegroundActive) return
         val manager = getSystemService(NotificationManager::class.java) ?: return
-        manager.notify(AppConfig.NOTIF_VPN_ID, buildNotification(title, subtitle))
+        runCatching {
+            manager.notify(AppConfig.NOTIF_VPN_ID, buildNotification(title, subtitle))
+        }
     }
 
     private fun buildNotification(title: String, subtitle: String): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
-            0,
-            Intent(this, MainActivity::class.java),
+            REQ_OPEN_APP,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val nextServerPending = PendingIntent.getService(
             this,
-            1,
-            Intent(this, FlowVpnService::class.java).apply { action = ACTION_NEXT_SERVER },
+            REQ_NEXT_SERVER,
+            Intent(this, FlowVpnService::class.java).setAction(ACTION_NEXT_SERVER),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val disconnectPending = PendingIntent.getService(
             this,
-            2,
-            Intent(this, FlowVpnService::class.java).apply { action = ACTION_STOP },
+            REQ_DISCONNECT,
+            Intent(this, FlowVpnService::class.java).setAction(ACTION_DISCONNECT),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -693,6 +972,7 @@ class FlowVpnService : VpnService() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(openAppIntent)
             .addAction(0, getString(R.string.notif_action_next_server), nextServerPending)
             .addAction(0, getString(R.string.notif_action_disconnect), disconnectPending)

@@ -49,7 +49,7 @@ jobs:
           fi
           echo "$KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/flowconnect-release.jks"
 
-      - name: Build Signed Release APKs & AAB
+      - name: Run Unit Tests & Build Signed Release APKs
         env:
           KEYSTORE_FILE: ${{ runner.temp }}/flowconnect-release.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -57,7 +57,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
           ./gradlew bundleRelease --no-daemon || echo "Skipping AAB bundle when ABI splits are active"
 
       - name: Prepare Release Artifacts & Checksums
@@ -90,10 +90,10 @@ jobs:
           body: |
             ## FlowConnect ${{ steps.meta.outputs.tag }}
 
-            - **Bulletproof Auto-Update:** Direct physical-network Socket + DNS binding outside dead VPN tunnels, multi-mirror fallback, and daily reset scheduling.
-            - **Zero-Drop Watchdog & Auto-Switch:** Smart (Hysteresis-protected), Stable (Failover-only), and Locked modes with seamless Xray hot-reload.
-            - **Bilingual RTL Support:** Native Persian (`فارسی`) and English UI with Two-Tier Pro Mode.
-            - **Built-in Iran Direct Routing & Split Tunneling.**
+            - **Zero-Deadlock VPN State Machine & Instant Disconnect:** Eliminated `coreMutex` deadlocks, added strict 12-second connect timeout, interruptible native JNI wrappers, and guaranteed instant Disconnect from any state (in-app, Quick Settings Tile, and Notification actions).
+            - **Reliable TUN FD & Xray-Core v26 Routing:** Duplicated TUN FD ownership (`dup().detachFd()`) for zero-drop hot-reloads, native `dns-out` port-53 interception, clean TCP/UDP routing rules, and fixed Fragment/WS schemas.
+            - **Rock-Solid Subscriptions & Exact Auto-Refresh Backoff:** Resilient URL/deep-link normalization (HTTP & HTTPS), instant Room persistence with live error & retry countdowns, physical-network Socket + DNS bypass outside dead VPN tunnels, and exact `10s -> 20s -> 40s -> 80s -> 160s -> 320s -> 5m cooldown -> reset` retry cycle.
+            - **Full Android 13/14/15 Stability Sweep:** Chained notification + VPN permission prompts, BackHandler navigation stack, localized Persian RTL & English UI, and Room v3 upgrade safety.
 
             > **Powered By MMDQb** • Telegram: [@MMDQb](https://t.me/MMDQb)
           files: |

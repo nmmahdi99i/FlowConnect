@@ -48,12 +48,14 @@ import com.flowconnect.vpn.data.preferences.UserSettings
 import com.flowconnect.vpn.ui.components.ConnectOrb
 import com.flowconnect.vpn.ui.components.SubscriptionCard
 import com.flowconnect.vpn.ui.theme.LocalFlowColors
+import com.flowconnect.vpn.updater.AutoRefreshStatus
 import com.flowconnect.vpn.vpn.VpnStatusSnapshot
 
 @Composable
 fun HomeScreen(
     settings: UserSettings,
     vpnState: VpnStatusSnapshot,
+    autoRefreshStatus: AutoRefreshStatus,
     subscription: SubscriptionEntity?,
     servers: List<ServerNodeEntity>,
     isSyncingSub: Boolean,
@@ -113,31 +115,38 @@ fun HomeScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Top 1/3: Compact Subscription Card (Display-only zone)
+        // Top 1/3: Compact Subscription Card (with live retry countdown & exact errors)
         SubscriptionCard(
             subscription = subscription,
             serverCount = servers.size,
             isSyncing = isSyncingSub,
+            autoRefreshStatus = autoRefreshStatus,
             onAddClick = onAddSubscription,
             onManageClick = onManageSubscriptions,
             onSyncClick = onSyncSubscription
         )
 
-        // Smart Diagnostic Banner (only shown when something actually needs attention)
+        // Smart Diagnostic Banner
         val diagMessage = when (vpnState.diagnosticStatus) {
             DiagnosticStatus.NO_PHYSICAL_INTERNET -> stringResource(R.string.diag_no_internet)
             DiagnosticStatus.SUBSCRIPTION_EXPIRED -> stringResource(R.string.diag_sub_expired)
             DiagnosticStatus.TUNNEL_RESET_REFRESHING -> stringResource(R.string.diag_sub_refreshing)
             DiagnosticStatus.NO_SERVERS -> stringResource(R.string.diag_no_servers)
+            DiagnosticStatus.CONNECTION_FAILED -> vpnState.errorMessage?.let {
+                stringResource(R.string.diag_connect_failed, it)
+            }
             DiagnosticStatus.NONE -> null
         }
 
-        if (diagMessage != null) {
+        if (!diagMessage.isNullOrBlank()) {
             Spacer(modifier = Modifier.height(10.dp))
+            val isError = vpnState.diagnosticStatus == DiagnosticStatus.CONNECTION_FAILED ||
+                vpnState.diagnosticStatus == DiagnosticStatus.NO_PHYSICAL_INTERNET
+            val bannerColor = if (isError) MaterialTheme.colorScheme.error else flowColors.optimizing
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = flowColors.optimizing.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, flowColors.optimizing.copy(alpha = 0.4f)),
+                color = bannerColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.4f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -148,13 +157,15 @@ fun HomeScreen(
                     Icon(
                         imageVector = Icons.Rounded.WarningAmber,
                         contentDescription = null,
-                        tint = flowColors.optimizing,
+                        tint = bannerColor,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
                         text = diagMessage,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

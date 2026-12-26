@@ -18,6 +18,8 @@ import com.flowconnect.vpn.data.model.AppThemeMode
 import com.flowconnect.vpn.data.model.SplitTunnelMode
 import com.flowconnect.vpn.data.model.SwitchMode
 import com.flowconnect.vpn.data.preferences.UserSettings
+import com.flowconnect.vpn.updater.AddSubscriptionResult
+import com.flowconnect.vpn.updater.AutoRefreshStatus
 import com.flowconnect.vpn.updater.ExactUpdateScheduler
 import com.flowconnect.vpn.updater.SubscriptionFallbackManager
 import com.flowconnect.vpn.updater.SyncResult
@@ -29,8 +31,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,12 +48,18 @@ data class InstalledAppItem(
     val isSystemApp: Boolean
 )
 
+data class SubDialogUiState(
+    val isSaving: Boolean = false,
+    val inlineError: String? = null
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class FlowViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val db = FlowConnectApp.instance.database
     private val prefs = FlowConnectApp.instance.preferences
+    private val autoRefresh = FlowConnectApp.instance.autoRefreshManager
     private val subManager = SubscriptionFallbackManager(appContext)
     private val delayTester = RealDelayTester(appContext)
 
@@ -62,6 +70,8 @@ class FlowViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val vpnState: StateFlow<VpnStatusSnapshot> = VpnRuntimeState.snapshot
+
+    val autoRefreshStatus: StateFlow<AutoRefreshStatus> = autoRefresh.status
 
     val subscriptions: StateFlow<List<SubscriptionEntity>> = db.subscriptionDao()
         .observeAll()
@@ -83,6 +93,9 @@ class FlowViewModel(application: Application) : AndroidViewModel(application) {
     private val _isSyncingSub = MutableStateFlow(false)
     val isSyncingSub: StateFlow<Boolean> = _isSyncingSub.asStateFlow()
 
+    private val _subDialogState = MutableStateFlow(SubDialogUiState())
+    val subDialogState: StateFlow<SubDialogUiState> = _subDialogState.asStateFlow()
+
     private val _installedApps = MutableStateFlow<List<InstalledAppItem>>(emptyList())
     val installedApps: StateFlow<List<InstalledAppItem>> = _installedApps.asStateFlow()
 
@@ -91,55 +104,152 @@ class FlowViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            val current = prefs.currentSettings()
-            ExactUpdateScheduler.scheduleAll(
-                context = appContext,
-                resetHour = current.dailyResetHour,
-                resetMinute = current.dailyResetMinute,
-                dailyEnabled = current.dailyResetScheduleEnabled
-            )
-            // Automatically refresh stale subscriptions when app launches after daily reset
-            val selected = db.subscriptionDao().getSelected()
-            if (selected != null && selected.autoUpdateEnabled && !selected.primaryUrl.startsWith("manual://")) {
-                val isStale = ExactUpdateScheduler.isStaleAfterDailyReset(
-                    lastUpdatedMillis = selected.lastUpdatedMillis,
+            runCatching {
+                val current = prefs.currentSettings()
+                ExactUpdateScheduler.scheduleAll(
+                    context = appContext,
                     resetHour = current.dailyResetHour,
-                    resetMinute = current.dailyResetMinute
+                    resetMinute = current.dailyResetMinute,
+                    dailyEnabled = current.dailyResetScheduleEnabled
                 )
-                if (isStale) {
-                    syncSubscription(selected.id)
+                // Automatically refresh stale subscriptions on launch via backoff engine
+                val selected = db.subscriptionDao().getSelected()
+                if (selected != null && selected.autoUpdateEnabled && !selected.primaryUrl.startsWith("manual://")) {
+                    val isStale = ExactUpdateScheduler.isStaleAfterDailyReset(
+                        lastUpdatedMillis = selected.lastUpdatedMillis,
+                        resetHour = current.dailyResetHour,
+                        resetMinute = current.dailyResetMinute
+                    )
+                    if (isStale) {
+                        autoRefresh.triggerRefreshWithBackoff(
+                            subscriptionId = selected.id,
+                            triggeredByResetOrWatchdog = true
+                        )
+                    }
                 }
+            }.onFailure {
+                LogBus.error("Init", "Startup initialization warning: ${it.message}")
             }
         }
     }
 
-    fun addSubscription(rawInput: String, customName: String, backupUrlsRaw: String) {
+    fun clearSubDialogError() {
+        _subDialogState.value = SubDialogUiState()
+    }
+
+    /**
+     * Adds a subscription or manual config link with explicit loading feedback and zero silent failures.
+     * Calls [onSaved] once the subscription is persisted in Room (whether initial sync succeeded
+     * or entered auto-retry backoff). Keeps the dialog open with inline error ONLY on invalid input.
+     */
+    fun addSubscription(
+        rawInput: String,
+        customName: String,
+        backupUrlsRaw: String,
+        onSaved: () -> Unit
+    ) {
+        if (_subDialogState.value.isSaving) return
         viewModelScope.launch {
+            _subDialogState.value = SubDialogUiState(isSaving = true, inlineError = null)
             _isSyncingSub.value = true
-            val backups = backupUrlsRaw
-                .lineSequence()
-                .map { it.trim() }
-                .filter { it.isNotBlank() }
-                .toList()
+            try {
+                val backups = backupUrlsRaw
+                    .lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .toList()
 
-            val result = subManager.addOrImport(
-                rawInput = rawInput,
-                customName = customName.trim(),
-                backupUrls = backups
-            )
-            _isSyncingSub.value = false
+                when (val result = subManager.addOrImport(rawInput, customName.trim(), backups)) {
+                    is AddSubscriptionResult.InvalidInput -> {
+                        _subDialogState.value = SubDialogUiState(isSaving = false, inlineError = result.reason)
+                    }
+                    is AddSubscriptionResult.SavedAndSynced -> {
+                        _subDialogState.value = SubDialogUiState()
+                        onSaved()
+                        _messages.tryEmit(
+                            "${result.subscription.name}: " +
+                                appContext.getString(R.string.sub_sync_success, result.nodeCount)
+                        )
+                        // Start background ping test without blocking user
+                        testAllPings(result.subscription.id)
+                    }
+                    is AddSubscriptionResult.SavedPendingRetry -> {
+                        _subDialogState.value = SubDialogUiState()
+                        onSaved()
+                        // Start exact 10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 300s -> 10... retry engine!
+                        autoRefresh.scheduleRetryAfterInitialFailure(
+                            subscriptionId = result.subscription.id,
+                            initialError = result.errorReason,
+                            triggeredByResetOrWatchdog = false
+                        )
+                        _messages.tryEmit(
+                            appContext.getString(R.string.sub_saved_retrying, result.errorReason)
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                LogBus.error("SubAdd", "Add subscription failed: $msg")
+                _subDialogState.value = SubDialogUiState(isSaving = false, inlineError = msg)
+            } finally {
+                _isSyncingSub.value = false
+            }
+        }
+    }
 
-            when (result) {
-                is SyncResult.Success -> {
-                    _messages.tryEmit(
-                        "${result.subscription.name}: " +
-                            appContext.getString(R.string.sub_sync_success, result.nodeCount)
+    fun editSubscription(
+        subscriptionId: Long,
+        rawUrl: String,
+        customName: String,
+        backupUrlsRaw: String,
+        onSaved: () -> Unit
+    ) {
+        if (_subDialogState.value.isSaving) return
+        viewModelScope.launch {
+            _subDialogState.value = SubDialogUiState(isSaving = true, inlineError = null)
+            _isSyncingSub.value = true
+            try {
+                val backups = backupUrlsRaw
+                    .lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .toList()
+
+                val updateRes = subManager.updateSubscriptionDetails(
+                    subscriptionId = subscriptionId,
+                    customName = customName.trim(),
+                    rawPrimaryUrl = rawUrl,
+                    backupUrls = backups
+                )
+                if (updateRes.isFailure) {
+                    _subDialogState.value = SubDialogUiState(
+                        isSaving = false,
+                        inlineError = updateRes.exceptionOrNull()?.message ?: "Invalid URL"
                     )
-                    testAllPings()
+                    return@launch
                 }
-                is SyncResult.Failure -> {
-                    _messages.tryEmit(appContext.getString(R.string.sub_sync_failed, result.reason))
+
+                val updated = updateRes.getOrThrow()
+                _subDialogState.value = SubDialogUiState()
+                onSaved()
+
+                if (!updated.primaryUrl.startsWith("manual://")) {
+                    val syncResult = autoRefresh.manualRefreshNow(updated.id)
+                    when (syncResult) {
+                        is SyncResult.Success -> {
+                            _messages.tryEmit(appContext.getString(R.string.sub_sync_success, syncResult.nodeCount))
+                            testAllPings(updated.id)
+                        }
+                        is SyncResult.Failure -> {
+                            _messages.tryEmit(appContext.getString(R.string.sub_saved_retrying, syncResult.reason))
+                        }
+                    }
                 }
+            } catch (t: Throwable) {
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                _subDialogState.value = SubDialogUiState(isSaving = false, inlineError = msg)
+            } finally {
+                _isSyncingSub.value = false
             }
         }
     }
@@ -153,45 +263,56 @@ class FlowViewModel(application: Application) : AndroidViewModel(application) {
         if (_isSyncingSub.value) return
         viewModelScope.launch {
             _isSyncingSub.value = true
-            val result = subManager.syncSubscription(subscriptionId, triggeredByResetOrWatchdog = false)
-            _isSyncingSub.value = false
-            when (result) {
-                is SyncResult.Success -> {
-                    _messages.tryEmit(appContext.getString(R.string.sub_sync_success, result.nodeCount))
+            try {
+                val result = autoRefresh.manualRefreshNow(subscriptionId)
+                when (result) {
+                    is SyncResult.Success -> {
+                        _messages.tryEmit(appContext.getString(R.string.sub_sync_success, result.nodeCount))
+                    }
+                    is SyncResult.Failure -> {
+                        _messages.tryEmit(appContext.getString(R.string.sub_sync_failed, result.reason))
+                    }
                 }
-                is SyncResult.Failure -> {
-                    _messages.tryEmit(appContext.getString(R.string.sub_sync_failed, result.reason))
-                }
+            } catch (t: Throwable) {
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                _messages.tryEmit(appContext.getString(R.string.sub_sync_failed, msg))
+            } finally {
+                _isSyncingSub.value = false
             }
         }
     }
 
     fun selectSubscription(subId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
-            db.subscriptionDao().clearSelection()
-            db.subscriptionDao().selectById(subId)
+            db.subscriptionDao().selectOnly(subId)
             prefs.setActiveServer(-1L, autoBest = true)
         }
     }
 
     fun deleteSubscription(sub: SubscriptionEntity) {
         viewModelScope.launch(Dispatchers.IO) {
+            autoRefresh.onSubscriptionDeleted(sub.id)
             val wasSelected = sub.isSelected
             db.subscriptionDao().delete(sub)
             if (wasSelected) {
                 val next = db.subscriptionDao().getAll().firstOrNull()
                 if (next != null) {
-                    db.subscriptionDao().selectById(next.id)
+                    db.subscriptionDao().selectOnly(next.id)
                 }
             }
         }
     }
 
-    fun testAllPings() {
-        val subId = selectedSubscription.value?.id ?: return
+    fun testAllPings(targetSubId: Long? = null) {
+        val subId = targetSubId ?: selectedSubscription.value?.id ?: return
         if (vpnState.value.isTestingPings) return
         viewModelScope.launch {
-            delayTester.testSubscriptionNodes(subId, settings.value)
+            runCatching {
+                delayTester.testSubscriptionNodes(subId, settings.value)
+            }.onFailure {
+                LogBus.error("DelayTest", "Ping sweep failed: ${it.message}")
+                VpnRuntimeState.setTestingPings(false)
+            }
         }
     }
 
@@ -219,9 +340,7 @@ class FlowViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setSwitchMode(mode: SwitchMode) {
-        viewModelScope.launch {
-            prefs.setSwitchMode(mode)
-        }
+        viewModelScope.launch { prefs.setSwitchMode(mode) }
     }
 
     fun setIranDirect(enabled: Boolean) {
@@ -306,6 +425,10 @@ class FlowViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissBatteryPrompt() {
         viewModelScope.launch { prefs.dismissBatteryPrompt() }
+    }
+
+    fun showMessage(msg: String) {
+        _messages.tryEmit(msg)
     }
 
     fun loadInstalledApps() {

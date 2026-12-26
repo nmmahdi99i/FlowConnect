@@ -41,7 +41,7 @@ data class UserSettings(
     val dailyResetHour: Int = AppConfig.DEFAULT_RESET_HOUR,
     val dailyResetMinute: Int = AppConfig.DEFAULT_RESET_MINUTE,
     val directBypassSubUpdate: Boolean = true,
-    val autoGenerateMirrors: Boolean = true,
+    val autoGenerateMirrors: Boolean = false,
     val language: AppLanguage = AppLanguage.SYSTEM,
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val batteryPromptDismissed: Boolean = false
@@ -100,7 +100,7 @@ class AppPreferences(private val context: Context) {
             dailyResetHour = prefs[Keys.DAILY_RESET_HOUR] ?: AppConfig.DEFAULT_RESET_HOUR,
             dailyResetMinute = prefs[Keys.DAILY_RESET_MINUTE] ?: AppConfig.DEFAULT_RESET_MINUTE,
             directBypassSubUpdate = prefs[Keys.DIRECT_BYPASS_SUB] ?: true,
-            autoGenerateMirrors = prefs[Keys.AUTO_GENERATE_MIRRORS] ?: true,
+            autoGenerateMirrors = prefs[Keys.AUTO_GENERATE_MIRRORS] ?: false,
             language = prefs[Keys.LANGUAGE]?.let {
                 runCatching { AppLanguage.valueOf(it) }.getOrNull()
             } ?: AppLanguage.SYSTEM,

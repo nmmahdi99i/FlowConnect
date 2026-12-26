@@ -4,6 +4,7 @@ enum class ConnectionState {
     DISCONNECTED,
     CONNECTING,
     CONNECTED,
+    RECONNECTING,
     OPTIMIZING,
     UPDATING_SUB,
     DISCONNECTING
@@ -34,7 +35,16 @@ enum class DiagnosticStatus {
     NO_PHYSICAL_INTERNET,
     SUBSCRIPTION_EXPIRED,
     TUNNEL_RESET_REFRESHING,
-    NO_SERVERS
+    NO_SERVERS,
+    CONNECTION_FAILED
+}
+
+enum class SubscriptionSyncStatus {
+    IDLE,
+    SYNCING,
+    RETRYING,
+    PAUSED_OFFLINE,
+    ERROR
 }
 
 enum class AppLanguage(val tag: String) {

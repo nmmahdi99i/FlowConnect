@@ -30,8 +30,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.flowconnect.vpn.R
 import com.flowconnect.vpn.core.AppConfig
-import com.flowconnect.vpn.data.model.ConnectionState
+import com.flowconnect.vpn.data.local.entity.SubscriptionEntity
 import com.flowconnect.vpn.ui.components.AddSubscriptionDialog
 import com.flowconnect.vpn.ui.components.DailyResetTimeDialog
 import com.flowconnect.vpn.ui.components.LiveLogsDialog
@@ -42,11 +43,13 @@ import com.flowconnect.vpn.ui.screens.HomeScreen
 import com.flowconnect.vpn.ui.screens.SettingsScreen
 import com.flowconnect.vpn.ui.theme.FlowConnectTheme
 import com.flowconnect.vpn.vpn.VpnController
+import com.flowconnect.vpn.vpn.VpnRuntimeState
 
 class MainActivity : AppCompatActivity() {
 
     private val viewModel: FlowViewModel by viewModels()
     private var pendingStartServerId: Long = -1L
+    private var notificationPermissionPromptedThisSession = false
     private var deepLinkUrlState = mutableStateOf<String?>(null)
 
     private val vpnPermissionLauncher = registerForActivityResult(
@@ -54,12 +57,19 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             VpnController.start(this, pendingStartServerId)
+        } else {
+            // User declined OS VPN dialog — guarantee clean Disconnected state
+            VpnRuntimeState.resetDisconnected()
+            viewModel.showMessage(getString(R.string.diag_vpn_permission_denied))
         }
     }
 
+    // Properly chained: never launches POST_NOTIFICATIONS and VpnService.prepare simultaneously!
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* Foreground VPN works regardless; permission enables live speed notification */ }
+    ) {
+        proceedToVpnPrepare(pendingStartServerId)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,10 +79,12 @@ class MainActivity : AppCompatActivity() {
         setContent {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
             val vpnState by viewModel.vpnState.collectAsStateWithLifecycle()
+            val autoRefreshStatus by viewModel.autoRefreshStatus.collectAsStateWithLifecycle()
             val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
             val selectedSub by viewModel.selectedSubscription.collectAsStateWithLifecycle()
             val servers by viewModel.servers.collectAsStateWithLifecycle()
             val isSyncing by viewModel.isSyncingSub.collectAsStateWithLifecycle()
+            val subDialogState by viewModel.subDialogState.collectAsStateWithLifecycle()
             val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
             val logs by viewModel.logs.collectAsStateWithLifecycle()
 
@@ -81,6 +93,7 @@ class MainActivity : AppCompatActivity() {
             var showSettings by remember { mutableStateOf(false) }
             var showServersSheet by remember { mutableStateOf(false) }
             var showAddSubDialog by remember { mutableStateOf(false) }
+            var editingSubscription by remember { mutableStateOf<SubscriptionEntity?>(null) }
             var showManageSubsSheet by remember { mutableStateOf(false) }
             var showSplitTunnelDialog by remember { mutableStateOf(false) }
             var showResetTimeDialog by remember { mutableStateOf(false) }
@@ -89,6 +102,8 @@ class MainActivity : AppCompatActivity() {
             val pendingDeepLink by deepLinkUrlState
             LaunchedEffect(pendingDeepLink) {
                 if (!pendingDeepLink.isNullOrBlank()) {
+                    viewModel.clearSubDialogError()
+                    editingSubscription = null
                     showAddSubDialog = true
                 }
             }
@@ -106,20 +121,30 @@ class MainActivity : AppCompatActivity() {
                     showResetTimeDialog ||
                     showSplitTunnelDialog ||
                     showAddSubDialog ||
+                    editingSubscription != null ||
                     showManageSubsSheet ||
                     showServersSheet ||
                     showSettings
 
-            // System Back stack: close topmost dialog/sheet first, then Settings -> Home,
-            // and only allow Activity exit when already on Home with nothing open.
+            // System Back stack: closes topmost dialog/sheet first, then Settings -> Home,
+            // and NEVER exits the app from sub-screens or open overlays.
             BackHandler(enabled = hasActiveBackTarget) {
                 when {
                     showLogsDialog -> showLogsDialog = false
                     showResetTimeDialog -> showResetTimeDialog = false
                     showSplitTunnelDialog -> showSplitTunnelDialog = false
                     showAddSubDialog -> {
-                        deepLinkUrlState.value = null
-                        showAddSubDialog = false
+                        if (!subDialogState.isSaving) {
+                            deepLinkUrlState.value = null
+                            viewModel.clearSubDialogError()
+                            showAddSubDialog = false
+                        }
+                    }
+                    editingSubscription != null -> {
+                        if (!subDialogState.isSaving) {
+                            viewModel.clearSubDialogError()
+                            editingSubscription = null
+                        }
                     }
                     showManageSubsSheet -> showManageSubsSheet = false
                     showServersSheet -> showServersSheet = false
@@ -128,35 +153,35 @@ class MainActivity : AppCompatActivity() {
             }
 
             FlowConnectTheme(themeMode = settings.themeMode) {
-                if (showSettings) {
-                    SettingsScreen(
-                        settings = settings,
-                        onBack = { showSettings = false },
-                        onIranDirectChange = viewModel::setIranDirect,
-                        onOpenSplitTunnel = {
-                            viewModel.loadInstalledApps()
-                            showSplitTunnelDialog = true
-                        },
-                        onDirectBypassSubChange = viewModel::setDirectBypassSubUpdate,
-                        onDailyResetToggle = { enabled ->
-                            viewModel.setDailyResetSchedule(enabled, settings.dailyResetHour, settings.dailyResetMinute)
-                        },
-                        onOpenResetTimePicker = { showResetTimeDialog = true },
-                        onLanguageChange = viewModel::setLanguage,
-                        onThemeChange = viewModel::setThemeMode,
-                        onProModeChange = viewModel::setProMode,
-                        onFragmentChange = viewModel::setFragment,
-                        onAllowLanChange = viewModel::setAllowLanShare,
-                        onFakeDnsChange = viewModel::setFakeDns,
-                        onMuxChange = viewModel::setMux,
-                        onBypassLanChange = viewModel::setBypassLan,
-                        onOpenLogs = { showLogsDialog = true },
-                        onOpenTelegram = { openExternalUrl(AppConfig.TELEGRAM_URL) }
-                    )
-                } else {
-                    Scaffold(
-                        snackbarHost = { SnackbarHost(snackbarHostState) }
-                    ) { paddingValues ->
+                Scaffold(
+                    snackbarHost = { SnackbarHost(snackbarHostState) }
+                ) { paddingValues ->
+                    if (showSettings) {
+                        SettingsScreen(
+                            settings = settings,
+                            onBack = { showSettings = false },
+                            onIranDirectChange = viewModel::setIranDirect,
+                            onOpenSplitTunnel = {
+                                viewModel.loadInstalledApps()
+                                showSplitTunnelDialog = true
+                            },
+                            onDirectBypassSubChange = viewModel::setDirectBypassSubUpdate,
+                            onDailyResetToggle = { enabled ->
+                                viewModel.setDailyResetSchedule(enabled, settings.dailyResetHour, settings.dailyResetMinute)
+                            },
+                            onOpenResetTimePicker = { showResetTimeDialog = true },
+                            onLanguageChange = viewModel::setLanguage,
+                            onThemeChange = viewModel::setThemeMode,
+                            onProModeChange = viewModel::setProMode,
+                            onFragmentChange = viewModel::setFragment,
+                            onAllowLanChange = viewModel::setAllowLanShare,
+                            onFakeDnsChange = viewModel::setFakeDns,
+                            onMuxChange = viewModel::setMux,
+                            onBypassLanChange = viewModel::setBypassLan,
+                            onOpenLogs = { showLogsDialog = true },
+                            onOpenTelegram = { openExternalUrl(AppConfig.TELEGRAM_URL) }
+                        )
+                    } else {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -165,14 +190,16 @@ class MainActivity : AppCompatActivity() {
                             HomeScreen(
                                 settings = settings,
                                 vpnState = vpnState,
+                                autoRefreshStatus = autoRefreshStatus,
                                 subscription = selectedSub,
                                 servers = servers,
                                 isSyncingSub = isSyncing,
                                 showBatteryPrompt = showBatteryPrompt,
                                 onToggleVpn = {
-                                    if (vpnState.isTunnelActive || vpnState.connectionState == ConnectionState.CONNECTING) {
+                                    if (vpnState.canDisconnect) {
                                         VpnController.stop(this@MainActivity)
                                     } else if (servers.isEmpty() && selectedSub == null) {
+                                        viewModel.clearSubDialogError()
                                         showAddSubDialog = true
                                     } else {
                                         requestConnectVpn(
@@ -182,7 +209,10 @@ class MainActivity : AppCompatActivity() {
                                 },
                                 onOpenServers = { showServersSheet = true },
                                 onOpenSettings = { showSettings = true },
-                                onAddSubscription = { showAddSubDialog = true },
+                                onAddSubscription = {
+                                    viewModel.clearSubDialogError()
+                                    showAddSubDialog = true
+                                },
                                 onManageSubscriptions = { showManageSubsSheet = true },
                                 onSyncSubscription = { viewModel.syncSelectedSubscription() },
                                 onSwitchModeChange = viewModel::setSwitchMode,
@@ -208,7 +238,7 @@ class MainActivity : AppCompatActivity() {
                         onSelectAutoBest = { viewModel.selectServer(null) },
                         onSelectServer = { node -> viewModel.selectServer(node) },
                         onToggleFavorite = viewModel::toggleFavorite,
-                        onTestAllPings = viewModel::testAllPings,
+                        onTestAllPings = { viewModel.testAllPings() },
                         onSyncSub = viewModel::syncSelectedSubscription,
                         onDismiss = { showServersSheet = false }
                     )
@@ -217,13 +247,57 @@ class MainActivity : AppCompatActivity() {
                 if (showAddSubDialog) {
                     AddSubscriptionDialog(
                         initialUrl = pendingDeepLink.orEmpty(),
+                        isSaving = subDialogState.isSaving,
+                        inlineError = subDialogState.inlineError,
+                        onInputEdited = viewModel::clearSubDialogError,
                         onConfirm = { url, name, backups ->
-                            deepLinkUrlState.value = null
-                            viewModel.addSubscription(url, name, backups)
+                            viewModel.addSubscription(
+                                rawInput = url,
+                                customName = name,
+                                backupUrlsRaw = backups,
+                                onSaved = {
+                                    deepLinkUrlState.value = null
+                                    showAddSubDialog = false
+                                }
+                            )
                         },
                         onDismiss = {
-                            deepLinkUrlState.value = null
-                            showAddSubDialog = false
+                            if (!subDialogState.isSaving) {
+                                deepLinkUrlState.value = null
+                                viewModel.clearSubDialogError()
+                                showAddSubDialog = false
+                            }
+                        }
+                    )
+                }
+
+                val subToEdit = editingSubscription
+                if (subToEdit != null) {
+                    AddSubscriptionDialog(
+                        isEditMode = true,
+                        initialUrl = if (subToEdit.primaryUrl.startsWith("manual://")) "" else subToEdit.primaryUrl,
+                        initialName = subToEdit.name,
+                        initialBackupUrls = subToEdit.backupUrls.joinToString("\n"),
+                        allowEmptyUrl = subToEdit.primaryUrl.startsWith("manual://"),
+                        isSaving = subDialogState.isSaving,
+                        inlineError = subDialogState.inlineError,
+                        onInputEdited = viewModel::clearSubDialogError,
+                        onConfirm = { url, name, backups ->
+                            viewModel.editSubscription(
+                                subscriptionId = subToEdit.id,
+                                rawUrl = if (subToEdit.primaryUrl.startsWith("manual://")) subToEdit.primaryUrl else url,
+                                customName = name,
+                                backupUrlsRaw = backups,
+                                onSaved = {
+                                    editingSubscription = null
+                                }
+                            )
+                        },
+                        onDismiss = {
+                            if (!subDialogState.isSaving) {
+                                viewModel.clearSubDialogError()
+                                editingSubscription = null
+                            }
                         }
                     )
                 }
@@ -232,8 +306,16 @@ class MainActivity : AppCompatActivity() {
                     ManageSubscriptionsSheet(
                         subscriptions = subscriptions,
                         onSelect = viewModel::selectSubscription,
+                        onEdit = { sub ->
+                            showManageSubsSheet = false
+                            viewModel.clearSubDialogError()
+                            editingSubscription = sub
+                        },
                         onDelete = viewModel::deleteSubscription,
-                        onAddNew = { showAddSubDialog = true },
+                        onAddNew = {
+                            viewModel.clearSubDialogError()
+                            showAddSubDialog = true
+                        },
                         onDismiss = { showManageSubsSheet = false }
                     )
                 }
@@ -286,16 +368,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestConnectVpn(serverId: Long) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        pendingStartServerId = serverId
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationPermissionPromptedThisSession) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
+                notificationPermissionPromptedThisSession = true
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
             }
         }
 
+        proceedToVpnPrepare(serverId)
+    }
+
+    private fun proceedToVpnPrepare(serverId: Long) {
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
             pendingStartServerId = serverId

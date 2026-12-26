@@ -12,7 +12,7 @@ import com.flowconnect.vpn.data.local.entity.SubscriptionEntity
 
 @Database(
     entities = [SubscriptionEntity::class, ServerNodeEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 @TypeConverters(Converters::class)

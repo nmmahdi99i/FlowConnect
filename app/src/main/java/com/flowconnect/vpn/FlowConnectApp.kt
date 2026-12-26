@@ -7,6 +7,7 @@ import android.os.Build
 import com.flowconnect.vpn.core.AppConfig
 import com.flowconnect.vpn.data.local.FlowDatabase
 import com.flowconnect.vpn.data.preferences.AppPreferences
+import com.flowconnect.vpn.updater.SubscriptionAutoRefreshManager
 
 class FlowConnectApp : Application() {
 
@@ -16,11 +17,15 @@ class FlowConnectApp : Application() {
     lateinit var preferences: AppPreferences
         private set
 
+    lateinit var autoRefreshManager: SubscriptionAutoRefreshManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         instance = this
         database = FlowDatabase.getInstance(this)
         preferences = AppPreferences(this)
+        autoRefreshManager = SubscriptionAutoRefreshManager(this)
         createNotificationChannels()
     }
 

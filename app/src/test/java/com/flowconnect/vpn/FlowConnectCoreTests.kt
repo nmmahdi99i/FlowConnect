@@ -1,22 +1,47 @@
 package com.flowconnect.vpn
 
+import com.flowconnect.vpn.core.AppConfig
 import com.flowconnect.vpn.data.local.entity.ServerNodeEntity
 import com.flowconnect.vpn.data.local.entity.SubscriptionEntity
+import com.flowconnect.vpn.data.model.ConnectionState
+import com.flowconnect.vpn.data.model.DiagnosticStatus
 import com.flowconnect.vpn.data.model.ProtocolType
+import com.flowconnect.vpn.data.model.SubscriptionSyncStatus
+import com.flowconnect.vpn.data.model.SwitchMode
 import com.flowconnect.vpn.data.preferences.UserSettings
+import com.flowconnect.vpn.updater.AutoRefreshEngine
 import com.flowconnect.vpn.updater.ConfigLinkParser
 import com.flowconnect.vpn.updater.DirectNetworkClient
 import com.flowconnect.vpn.updater.FetchPath
+import com.flowconnect.vpn.updater.RetryBackoffSchedule
 import com.flowconnect.vpn.updater.SubscriptionFallbackManager
+import com.flowconnect.vpn.updater.SyncResult
+import com.flowconnect.vpn.vpn.AutoSwitchEngine
+import com.flowconnect.vpn.vpn.ConnectOutcome
 import com.flowconnect.vpn.vpn.RealDelayTester
+import com.flowconnect.vpn.vpn.VpnStateMachine
 import com.flowconnect.vpn.vpn.XrayConfigGenerator
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLHandshakeException
 
 class FlowConnectCoreTests {
 
@@ -25,6 +50,187 @@ class FlowConnectCoreTests {
 
     private fun b64UrlNoPad(text: String): String =
         Base64.getUrlEncoder().withoutPadding().encodeToString(text.toByteArray(Charsets.UTF_8))
+
+    // =========================================================================
+    // 1. EXACT RETRY BACKOFF SCHEDULE & AUTO-REFRESH ENGINE TESTS
+    // =========================================================================
+
+    @Test
+    fun testExactRetryBackoffSequenceAndCycleReset() {
+        val schedule = RetryBackoffSchedule()
+
+        // Must match: 10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 300 (5m cooldown) -> 10 -> 20 -> ...
+        val expectedDelays = listOf(
+            10L, 20L, 40L, 80L, 160L, 320L, 300L,
+            10L, 20L, 40L, 80L, 160L, 320L, 300L,
+            10L, 20L
+        )
+        val expectedCooldownFlags = listOf(
+            false, false, false, false, false, false, true,
+            false, false, false, false, false, false, true,
+            false, false
+        )
+
+        val actualDelays = mutableListOf<Long>()
+        val actualCooldowns = mutableListOf<Boolean>()
+        repeat(expectedDelays.size) {
+            val step = schedule.nextStep()
+            actualDelays.add(step.delaySeconds)
+            actualCooldowns.add(step.isCooldown)
+        }
+
+        assertEquals(expectedDelays, actualDelays)
+        assertEquals(expectedCooldownFlags, actualCooldowns)
+
+        // Reset on success returns cleanly to 10s
+        schedule.reset()
+        assertEquals(0, schedule.currentStepIndex())
+        assertEquals(10L, schedule.nextDelaySeconds())
+        assertEquals(20L, schedule.nextDelaySeconds())
+    }
+
+    @Test
+    fun testAutoRefreshEngineExecutesExactBackoffAndResetsOnSuccess() = runBlocking {
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val recordedSleeps = CopyOnWriteArrayList<Long>()
+            val attempts = AtomicInteger(0)
+            val sub = SubscriptionEntity(id = 42L, name = "TestSub", primaryUrl = "https://example.com/sub")
+
+            // Fail 9 attempts (initial + 10, 20, 40, 80, 160, 320, 300, 10, 20), succeed on 10th!
+            val engine = AutoRefreshEngine(
+                scope = testScope,
+                isPhysicalOnline = { true },
+                attemptSync = { _, _ ->
+                    val n = attempts.incrementAndGet()
+                    if (n <= 9) {
+                        SyncResult.Failure("HTTP 502 (Bad Gateway)")
+                    } else {
+                        SyncResult.Success(sub, nodeCount = 5, usedUrl = sub.primaryUrl, usedDirectNetwork = true)
+                    }
+                },
+                sleepSeconds = { seconds, onTick ->
+                    recordedSleeps.add(seconds)
+                    onTick(seconds)
+                    onTick(0L)
+                }
+            )
+
+            val job = engine.triggerRefresh(subscriptionId = 42L, triggeredByResetOrWatchdog = true)
+            job.join()
+
+            // Exactly 9 delays before the 10th (successful) attempt:
+            // 10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 300 (cooldown) -> 10 -> 20
+            assertEquals(
+                listOf(10L, 20L, 40L, 80L, 160L, 320L, 300L, 10L, 20L),
+                recordedSleeps.toList()
+            )
+            assertEquals(10, attempts.get())
+            // Backoff must be reset cleanly to step 0 (10s) and status IDLE after success
+            assertEquals(0, engine.scheduleFor(42L).currentStepIndex())
+            assertEquals(SubscriptionSyncStatus.IDLE, engine.status.value.status)
+            assertNull(engine.status.value.lastError)
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun testAutoRefreshEnginePausesWhenOfflineAndResetsBackoffOnInternetReturn() = runBlocking {
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val online = AtomicBoolean(true)
+            val recordedSleeps = CopyOnWriteArrayList<Long>()
+            val attempts = AtomicInteger(0)
+            val pausedReached = CompletableDeferred<Unit>()
+            val sub = SubscriptionEntity(id = 7L, name = "OfflineTest", primaryUrl = "https://example.com/sub")
+
+            val engine = AutoRefreshEngine(
+                scope = testScope,
+                isPhysicalOnline = { online.get() },
+                attemptSync = { _, _ ->
+                    when (attempts.incrementAndGet()) {
+                        1 -> SyncResult.Failure("Timeout 1") // sleeps 10s
+                        2 -> {
+                            // Internet drops during 2nd failure -> must pause offline instead of sleeping 20s
+                            online.set(false)
+                            SyncResult.Failure("Offline")
+                        }
+                        3 -> SyncResult.Failure("First fail after reconnect") // backoff reset -> must sleep 10s!
+                        else -> SyncResult.Success(sub, 3, sub.primaryUrl, true)
+                    }
+                },
+                sleepSeconds = { seconds, onTick ->
+                    recordedSleeps.add(seconds)
+                    onTick(seconds)
+                    onTick(0L)
+                }
+            )
+
+            val job = engine.triggerRefresh(subscriptionId = 7L, triggeredByResetOrWatchdog = true)
+
+            // Wait until engine enters PAUSED_OFFLINE
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (engine.status.value.status == SubscriptionSyncStatus.PAUSED_OFFLINE) {
+                    pausedReached.complete(Unit)
+                    break
+                }
+                delay(10L)
+            }
+            assertTrue("Engine should pause in PAUSED_OFFLINE when physical internet drops", pausedReached.isCompleted)
+
+            // Bring internet back -> must reset backoff to 10s and resume immediately!
+            online.set(true)
+            engine.notifyPhysicalInternetRestored()
+            job.join()
+
+            // First fail slept 10s, 2nd went offline (no 20s sleep), after reconnect 3rd fail slept 10s (reset!), 4th succeeded
+            assertEquals(listOf(10L, 10L), recordedSleeps.toList())
+            assertEquals(4, attempts.get())
+            assertEquals(SubscriptionSyncStatus.IDLE, engine.status.value.status)
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    // =========================================================================
+    // 2. SUBSCRIPTION URL NORMALIZATION, PARSING & ERROR HANDLING TESTS
+    // =========================================================================
+
+    @Test
+    fun testSubscriptionUrlNormalizationHandlesWhitespaceHttpUnderscoresFragmentsAndDeepLinks() {
+        // Leading/trailing whitespace & newlines + http:// cleartext allowed
+        val httpClean = SubscriptionFallbackManager.normalizeUrlDetailed("  \n http://sub_1.example.com:8080/api/sub?token=abc#My%20Profile%20سرور \n ")
+        assertNotNull(httpClean)
+        assertEquals("http://sub_1.example.com:8080/api/sub?token=abc", httpClean!!.fetchUrl)
+        assertEquals("sub_1.example.com", httpClean.host)
+        assertEquals("My Profile سرور", httpClean.fragmentName)
+
+        // Multi-line message pasted from Telegram with Persian label before URL
+        val telegramPaste = "🔥 اشتراک جدید شما:\nhttps://panel.my_domain.org/sub/xyz123#پروفایل اصلی\nموفق باشید"
+        val extracted = SubscriptionFallbackManager.normalizeUrlDetailed(telegramPaste)
+        assertNotNull(extracted)
+        assertEquals("https://panel.my_domain.org/sub/xyz123", extracted!!.fetchUrl)
+        assertEquals("پروفایل اصلی", extracted.fragmentName)
+
+        // v2rayng:// deep-link wrapper
+        val v2rayLink = "v2rayng://install-sub?url=https%3A%2F%2Fsub.example.net%2Ftoken"
+        assertEquals("https://sub.example.net/token", SubscriptionFallbackManager.normalizeUrl(v2rayLink))
+
+        // sub:// base64 wrapper
+        val subWrapped = "sub://${b64UrlNoPad("https://mirror.example.io/get/123")}"
+        assertEquals("https://mirror.example.io/get/123", SubscriptionFallbackManager.normalizeUrl(subWrapped))
+
+        // Invalid garbage must return null (never crash)
+        assertNull(SubscriptionFallbackManager.normalizeUrl("   "))
+        assertNull(SubscriptionFallbackManager.normalizeUrl("hello world not a url"))
+
+        // Direct Base64 config payload detection
+        val rawVless = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls#DirectNode"
+        assertTrue(SubscriptionFallbackManager.containsDirectConfigs(b64(rawVless)))
+        assertTrue(SubscriptionFallbackManager.containsDirectConfigs("Label:\n$rawVless"))
+    }
 
     @Test
     fun testVlessRealityWsGrpcXhttpAndExactRemarkPreservation() {
@@ -45,7 +251,7 @@ class FlowConnectCoreTests {
         )
         assertEquals(4, nodes.size)
 
-        // Exact original remark preserved (including literal '+' and Persian characters, zero location rewriting)
+        // Exact original remark preserved (zero location/country guessing!)
         assertEquals("My Custom+Node سرور", nodes[0].name)
         assertEquals(ProtocolType.VLESS, nodes[0].protocol)
         assertEquals("example.com", nodes[0].address)
@@ -68,7 +274,6 @@ class FlowConnectCoreTests {
         val ssSip002 = "ss://${b64UrlNoPad("aes-256-gcm:myPass:word")}@ss1.example.com:8388#SS-SIP002"
         val ssLegacy = "ss://${b64("chacha20-ietf-poly1305:legacyPass@ss2.example.com:9000")}#SS-Legacy"
 
-        // Wrap entire subscription in URL-safe unpadded Base64 + BOM
         val payload = "\uFEFF" + b64UrlNoPad("$vmessUri\n$trojanUri\n$ssSip002\n$ssLegacy")
         val nodes = ConfigLinkParser.parseSubscriptionPayload(7L, payload)
 
@@ -91,7 +296,31 @@ class FlowConnectCoreTests {
     }
 
     @Test
-    fun testXrayConfigGeneratorFullTunnelHasNativeTunInboundAndValidProtocols() {
+    fun testHumanReadableFetchErrorFormattingAndHtmlRejection() {
+        assertTrue(DirectNetworkClient.looksLikeHtmlErrorPage("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"))
+        assertTrue(DirectNetworkClient.looksLikeHtmlErrorPage("<html><head><title>403 Forbidden</title></head></html>"))
+        assertFalse(DirectNetworkClient.looksLikeHtmlErrorPage("vless://uuid@host:443#node"))
+
+        assertTrue(
+            DirectNetworkClient.formatHumanReadableError(UnknownHostException("sub.test"), "https://sub.test/abc")
+                .contains("DNS error", ignoreCase = true)
+        )
+        assertTrue(
+            DirectNetworkClient.formatHumanReadableError(SocketTimeoutException("timeout"), "https://sub.test/abc")
+                .contains("timed out", ignoreCase = true)
+        )
+        assertTrue(
+            DirectNetworkClient.formatHumanReadableError(SSLHandshakeException("CertPathValidatorException"), "https://sub.test/abc")
+                .contains("SSL/TLS", ignoreCase = true)
+        )
+    }
+
+    // =========================================================================
+    // 3. XRAY CONFIG GENERATOR SCHEMA VALIDITY TESTS
+    // =========================================================================
+
+    @Test
+    fun testXrayConfigGeneratorFullTunnelSchemaAndRoutingValidity() {
         val realityUri =
             "vless://11111111-2222-3333-4444-555555555555@example.com:443" +
                 "?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com" +
@@ -101,7 +330,8 @@ class FlowConnectCoreTests {
             iranDirectEnabled = true,
             bypassLanEnabled = true,
             fakeDnsEnabled = true,
-            fragmentEnabled = false
+            fragmentEnabled = true,
+            muxEnabled = true
         )
 
         val fullJson = XrayConfigGenerator.generateConfigJson(
@@ -113,25 +343,40 @@ class FlowConnectCoreTests {
         )
         val root = JsonParser.parseString(fullJson).asJsonObject
 
-        // Must have native tun inbound + socks-in + http-in
-        val inbounds = root.getAsJsonArray("inbounds")
-        assertNotNull(inbounds)
-        val tunInbound = inbounds.map { it.asJsonObject }.firstOrNull { it.get("protocol").asString == "tun" }
+        // 1. Native tun inbound with port=0, name=xray0, MTU=1500
+        val inbounds = root.getAsJsonArray("inbounds").map { it.asJsonObject }
+        val tunInbound = inbounds.firstOrNull { it.get("protocol").asString == "tun" }
         assertNotNull("Missing native Xray tun inbound!", tunInbound)
-        assertEquals(1500, tunInbound!!.getAsJsonObject("settings").get("MTU").asInt)
+        assertEquals(0, tunInbound!!.get("port").asInt)
+        assertEquals(1500, tunInbound.getAsJsonObject("settings").get("MTU").asInt)
         assertEquals("xray0", tunInbound.getAsJsonObject("settings").get("name").asString)
 
-        // FakeDNS pool must be present when fakeDnsEnabled = true
-        assertTrue(root.has("fakedns"))
+        // 2. DNS-out outbound + TUN port 53 interception rule
+        val outbounds = root.getAsJsonArray("outbounds").map { it.asJsonObject }
+        assertTrue(outbounds.any { it.get("tag").asString == "dns-out" && it.get("protocol").asString == "dns" })
 
-        // Routing must NOT reference geoip:ir or geosite:ir when hasGeoIp/hasGeoSite are false
+        val rules = root.getAsJsonObject("routing").getAsJsonArray("rules")
+        val ruleObjs = rules.map { it.asJsonObject }
+        assertTrue(ruleObjs.any { it.get("outboundTag").asString == "dns-out" && it.get("port")?.asInt == 53 })
+
+        // 3. Must NOT emit invalid port "0-65535" or root-only SO_MARK "mark"
+        assertFalse("Must not emit invalid port 0-65535", fullJson.contains("0-65535"))
+        val fragmentOutbound = outbounds.firstOrNull { it.get("tag").asString == "fragment" }
+        assertNotNull(fragmentOutbound)
+        assertFalse(
+            "Fragment sockopt must NOT set SO_MARK on non-root Android",
+            fragmentOutbound!!.getAsJsonObject("streamSettings").getAsJsonObject("sockopt").has("mark")
+        )
+
+        // 4. FakeDNS pool present & missing geo files not referenced
+        assertTrue(root.has("fakedns"))
         assertFalse(fullJson.contains("geoip:ir"))
         assertFalse(fullJson.contains("geosite:ir"))
         assertFalse(fullJson.contains("geoip:private"))
 
-        // Verify Reality fields
-        val proxy = root.getAsJsonArray("outbounds")[0].asJsonObject
-        assertEquals("vless", proxy.get("protocol").asString)
+        // 5. VLESS Reality + flow must NOT enable mux
+        val proxy = outbounds[0]
+        assertFalse("VLESS Reality/Vision must not attach mux", proxy.has("mux"))
         val reality = proxy.getAsJsonObject("streamSettings").getAsJsonObject("realitySettings")
         assertEquals("PUBKEY123", reality.get("publicKey").asString)
         assertEquals("abcd", reality.get("shortId").asString)
@@ -140,8 +385,9 @@ class FlowConnectCoreTests {
     }
 
     @Test
-    fun testXrayConfigGeneratorDelayTestConfigIsMinimalAndValidForAllProtocols() {
+    fun testXrayConfigGeneratorValidForAllProtocolsAndWsHasCleanHostField() {
         val uris = listOf(
+            "vless://11111111-2222-3333-4444-555555555555@ws.example.com:443?type=ws&security=tls&path=%2Fws&host=cdn.example.com#WS1",
             "vless://11111111-2222-3333-4444-555555555555@a.example.com:443?type=grpc&security=tls&serviceName=svc#G1",
             "vless://11111111-2222-3333-4444-555555555555@b.example.com:443?type=xhttp&security=tls&path=%2Fxh&mode=stream-up#X1",
             "vmess://${b64("""{"v":"2","ps":"V1","add":"c.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","net":"ws","path":"/ws","host":"c.example.com","tls":"tls","sni":null}""")}",
@@ -163,33 +409,229 @@ class FlowConnectCoreTests {
             assertFalse("Delay test config must not contain fakedns", root.has("fakedns"))
             assertEquals(1, root.getAsJsonArray("outbounds").size())
             assertEquals("proxy", root.getAsJsonArray("outbounds")[0].asJsonObject.get("tag").asString)
+
+            // Full config must also parse cleanly
+            val fullJson = XrayConfigGenerator.generateConfigJson(
+                node = node,
+                settings = settings,
+                hasGeoIp = true,
+                hasGeoSite = true,
+                forDelayTestOnly = false
+            )
+            val fullRoot = JsonParser.parseString(fullJson).asJsonObject
+            assertTrue(fullRoot.has("inbounds"))
+            assertTrue(fullRoot.has("outbounds"))
+            assertTrue(fullRoot.has("routing"))
         }
 
+        // Verify WS uses clean "host" field without conflicting duplicate "headers.Host"
+        val wsNode = ConfigLinkParser.parseSingleUri(1L, uris[0], 0)!!
+        val wsObj = JsonParser.parseString(
+            XrayConfigGenerator.generateConfigJson(wsNode, settings, forDelayTestOnly = true)
+        ).asJsonObject.getAsJsonArray("outbounds")[0].asJsonObject
+            .getAsJsonObject("streamSettings").getAsJsonObject("wsSettings")
+        assertEquals("cdn.example.com", wsObj.get("host").asString)
+        assertFalse(wsObj.has("headers"))
+
         // Verify gRPC gun mode does NOT force multiMode = true
-        val grpcNode = ConfigLinkParser.parseSingleUri(1L, uris[0], 0)!!
-        val grpcJson = JsonParser.parseString(
+        val grpcNode = ConfigLinkParser.parseSingleUri(1L, uris[1], 0)!!
+        val grpcSettings = JsonParser.parseString(
             XrayConfigGenerator.generateConfigJson(grpcNode, settings, forDelayTestOnly = true)
-        ).asJsonObject
-        val grpcSettings = grpcJson.getAsJsonArray("outbounds")[0].asJsonObject
+        ).asJsonObject.getAsJsonArray("outbounds")[0].asJsonObject
             .getAsJsonObject("streamSettings").getAsJsonObject("grpcSettings")
         assertFalse(grpcSettings.get("multiMode").asBoolean)
     }
 
+    // =========================================================================
+    // 4. VPN STATE MACHINE (ZERO DEADLOCK, INSTANT DISCONNECT, 12s TIMEOUT)
+    // =========================================================================
+
+    @Test
+    fun testVpnStateMachineDisconnectInterruptsHungConnectImmediatelyWithoutDeadlock() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            assertEquals(12_000L, AppConfig.CONNECT_TIMEOUT_MS)
+            assertEquals(2_000L, AppConfig.CORE_STOP_TIMEOUT_MS)
+
+            val tunClosed = AtomicBoolean(false)
+            val coreStopped = AtomicBoolean(false)
+            val serviceStopped = AtomicBoolean(false)
+            val connectStarted = CompletableDeferred<Unit>()
+
+            val sm = VpnStateMachine(
+                scope = scope,
+                connectTimeoutMs = 12_000L,
+                coreStopTimeoutMs = 500L,
+                closeTunImmediate = { tunClosed.set(true) },
+                stopCoreBlocking = {
+                    delay(20L)
+                    coreStopped.set(true)
+                },
+                onServiceStopped = { serviceStopped.set(true) }
+            )
+
+            // Launch a connect that hangs indefinitely
+            sm.startConnect {
+                connectStarted.complete(Unit)
+                delay(60_000L)
+                ConnectOutcome.Failed("Should have been cancelled")
+            }
+
+            connectStarted.await()
+            assertEquals(ConnectionState.CONNECTING, sm.currentSnapshot().connectionState)
+            assertTrue(sm.currentSnapshot().canDisconnect)
+
+            // Tap Disconnect MID-CONNECTING -> must NEVER deadlock and must complete immediately!
+            val startMs = System.currentTimeMillis()
+            val disconnectJob = sm.disconnectNow()
+            disconnectJob.join()
+            val elapsedMs = System.currentTimeMillis() - startMs
+
+            assertTrue("Disconnect mid-connecting should finish promptly (took ${elapsedMs}ms)", elapsedMs < 1_000L)
+            assertEquals(ConnectionState.DISCONNECTED, sm.currentSnapshot().connectionState)
+            assertTrue(tunClosed.get())
+            assertTrue(coreStopped.get())
+            assertTrue(serviceStopped.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun testVpnStateMachineDisconnectCompletesEvenWhenNativeStopLoopHangsForever() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val tunClosed = AtomicBoolean(false)
+            val serviceStopped = AtomicBoolean(false)
+
+            val sm = VpnStateMachine(
+                scope = scope,
+                connectTimeoutMs = 5_000L,
+                coreStopTimeoutMs = 150L,
+                closeTunImmediate = { tunClosed.set(true) },
+                stopCoreBlocking = {
+                    // Simulate a wedged Go StopLoop() call that never returns
+                    delay(60_000L)
+                },
+                onServiceStopped = { serviceStopped.set(true) }
+            )
+
+            sm.startConnect {
+                delay(60_000L)
+                ConnectOutcome.Failed("hung")
+            }
+            delay(30L)
+            assertEquals(ConnectionState.CONNECTING, sm.currentSnapshot().connectionState)
+
+            val startMs = System.currentTimeMillis()
+            sm.disconnectNow().join()
+            val elapsedMs = System.currentTimeMillis() - startMs
+
+            assertTrue("Disconnect must respect coreStopTimeoutMs (took ${elapsedMs}ms)", elapsedMs < 1_000L)
+            assertTrue(tunClosed.get())
+            assertTrue(serviceStopped.get())
+            assertEquals(ConnectionState.DISCONNECTED, sm.currentSnapshot().connectionState)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun testVpnStateMachineConnectTimeoutCleanlyTearsDownAndReturnsToDisconnected() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val tunClosed = AtomicBoolean(false)
+            val coreStopped = AtomicBoolean(false)
+            val serviceStopped = AtomicBoolean(false)
+
+            val sm = VpnStateMachine(
+                scope = scope,
+                connectTimeoutMs = 200L, // Deterministic fast test of the 12s timeout mechanism
+                coreStopTimeoutMs = 200L,
+                closeTunImmediate = { tunClosed.set(true) },
+                stopCoreBlocking = { coreStopped.set(true) },
+                onServiceStopped = { serviceStopped.set(true) }
+            )
+
+            val job = sm.startConnect {
+                delay(5_000L) // Exceeds timeout
+                ConnectOutcome.Failed("never reached")
+            }
+            job.join()
+
+            val snap = sm.currentSnapshot()
+            assertEquals(ConnectionState.DISCONNECTED, snap.connectionState)
+            assertEquals(DiagnosticStatus.CONNECTION_FAILED, snap.diagnosticStatus)
+            assertNotNull(snap.errorMessage)
+            assertTrue(snap.errorMessage!!.contains("timed out", ignoreCase = true))
+            assertTrue(tunClosed.get())
+            assertTrue(coreStopped.get())
+            assertTrue(serviceStopped.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun testVpnStateMachineFullConnectedLifecycle() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val node = ServerNodeEntity(
+                id = 99L,
+                subscriptionId = 1L,
+                protocol = ProtocolType.VLESS,
+                rawUri = "vless://uuid@example.com:443#Node-A",
+                name = "Node-A",
+                address = "example.com",
+                port = 443
+            )
+            val readyCalled = AtomicBoolean(false)
+
+            val sm = VpnStateMachine(
+                scope = scope,
+                connectTimeoutMs = 2_000L,
+                coreStopTimeoutMs = 200L,
+                closeTunImmediate = {},
+                stopCoreBlocking = {},
+                onConnectedReady = { server, ping ->
+                    assertEquals("Node-A", server.name)
+                    assertEquals(118, ping)
+                    readyCalled.set(true)
+                }
+            )
+
+            sm.startConnect {
+                delay(25L)
+                ConnectOutcome.Connected(node, 118)
+            }.join()
+
+            assertTrue(readyCalled.get())
+            assertEquals(ConnectionState.CONNECTED, sm.currentSnapshot().connectionState)
+            assertEquals("Node-A", sm.currentSnapshot().activeServer?.name)
+            assertEquals(118, sm.currentSnapshot().activePingMs)
+
+            sm.disconnectNow().join()
+            assertEquals(ConnectionState.DISCONNECTED, sm.currentSnapshot().connectionState)
+            assertNull(sm.currentSnapshot().activeServer)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // =========================================================================
+    // 5. DUAL-PATH FETCH ORDER, AUTO-SWITCH & PING SORTING TESTS
+    // =========================================================================
+
     @Test
     fun testDualPathFetchOrderAndCandidateMirrorBuilding() {
-        // When FlowConnect VPN is OFF (including when another VPN is active): SYSTEM_DEFAULT first!
         assertEquals(
             listOf(FetchPath.SYSTEM_DEFAULT, FetchPath.DIRECT_PHYSICAL),
             DirectNetworkClient.resolveFetchOrder(isOwnVpnActive = false, directBypassEnabled = true)
         )
-        // When FlowConnect VPN is ON with directBypass: DIRECT_PHYSICAL first, then LOCAL_PROXY, then SYSTEM_DEFAULT
         assertEquals(
             listOf(FetchPath.DIRECT_PHYSICAL, FetchPath.LOCAL_PROXY, FetchPath.SYSTEM_DEFAULT),
             DirectNetworkClient.resolveFetchOrder(isOwnVpnActive = true, directBypassEnabled = true)
         )
-        // HTML error detection
-        assertTrue(DirectNetworkClient.looksLikeHtmlErrorPage("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"))
-        assertFalse(DirectNetworkClient.looksLikeHtmlErrorPage("vless://uuid@host:443#node"))
 
         val sub = SubscriptionEntity(
             name = "Test",
@@ -197,15 +639,26 @@ class FlowConnectCoreTests {
             backupUrls = listOf("http://198.51.100.10:8080/sub/token123"),
             lastSuccessfulUrl = "https://example.org/sub/token123"
         )
-        val urls = SubscriptionFallbackManager.buildCandidateUrls(sub, autoGenerateMirrors = true)
-        assertEquals("https://example.org/sub/token123", urls[0])
-        assertEquals("https://sub.example.org/sub/token123", urls[1])
-        assertEquals("http://198.51.100.10:8080/sub/token123", urls[2])
-        assertTrue(urls.contains("http://example.org/sub/token123"))
+        val urlsWithMirrors = SubscriptionFallbackManager.buildCandidateUrls(sub, autoGenerateMirrors = true)
+        assertEquals("https://example.org/sub/token123", urlsWithMirrors[0])
+        assertEquals("https://sub.example.org/sub/token123", urlsWithMirrors[1])
+        assertEquals("http://198.51.100.10:8080/sub/token123", urlsWithMirrors[2])
+        assertTrue(urlsWithMirrors.contains("http://example.org/sub/token123"))
+
+        // With autoGenerateMirrors = false, only explicit URLs are queried (zero phantom mirror timeouts)
+        val urlsExplicitOnly = SubscriptionFallbackManager.buildCandidateUrls(sub, autoGenerateMirrors = false)
+        assertEquals(
+            listOf(
+                "https://example.org/sub/token123",
+                "https://sub.example.org/sub/token123",
+                "http://198.51.100.10:8080/sub/token123"
+            ),
+            urlsExplicitOnly
+        )
     }
 
     @Test
-    fun testPingSortingRanksHealthyAboveUntestedAboveTimeout() {
+    fun testPingSortingAndAutoSwitchModes() {
         val nodes = listOf(
             ServerNodeEntity(id = 1, subscriptionId = 1, protocol = ProtocolType.VLESS, rawUri = "u1", name = "Timeout", address = "1.1.1.1", port = 443, latencyMs = ServerNodeEntity.LATENCY_TIMEOUT, sortOrder = 0),
             ServerNodeEntity(id = 2, subscriptionId = 1, protocol = ProtocolType.VLESS, rawUri = "u2", name = "Slow", address = "1.1.1.2", port = 443, latencyMs = 420, sortOrder = 1),
@@ -215,5 +668,18 @@ class FlowConnectCoreTests {
 
         val sorted = RealDelayTester.sortNodesByPing(nodes)
         assertEquals(listOf("Fast", "Slow", "Untested", "Timeout"), sorted.map { it.name })
+
+        // AUTO_FASTEST switches from 420ms to 95ms (-325ms >= 250ms hysteresis)
+        val smartDecision = AutoSwitchEngine.evaluate(nodes, currentNodeId = 2L, mode = SwitchMode.AUTO_FASTEST, forceFailover = false)
+        assertTrue(smartDecision.shouldSwitch)
+        assertEquals(4L, smartDecision.targetNode?.id)
+
+        // FAILOVER_ONLY stays on healthy 420ms node when forceFailover = false
+        val stableDecision = AutoSwitchEngine.evaluate(nodes, currentNodeId = 2L, mode = SwitchMode.FAILOVER_ONLY, forceFailover = false)
+        assertFalse(stableDecision.shouldSwitch)
+
+        // MANUAL_LOCK stays on node 2 even if slower
+        val lockDecision = AutoSwitchEngine.evaluate(nodes, currentNodeId = 2L, mode = SwitchMode.MANUAL_LOCK, forceFailover = false)
+        assertFalse(lockDecision.shouldSwitch)
     }
 }

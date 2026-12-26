@@ -22,7 +22,8 @@ class RealDelayTester(private val context: Context) {
 
     companion object {
         private const val MAX_CONCURRENT_PROBES = 3
-        private const val SINGLE_PROBE_TIMEOUT_MS = 6_500L
+        private const val PRIMARY_PROBE_TIMEOUT_MS = 5_000L
+        private const val FALLBACK_PROBE_TIMEOUT_MS = 4_000L
 
         /**
          * Sorts servers strictly:
@@ -48,8 +49,8 @@ class RealDelayTester(private val context: Context) {
     }
 
     /**
-     * Tests all nodes for a subscription with bounded concurrency (max 3 parallel probes),
-     * persists real end-to-end latencies in Room, and returns nodes sorted strictly by latency.
+     * Tests all nodes for a subscription with bounded concurrency (Semaphore(3)),
+     * truly interruptible per-node timeouts, and persists real end-to-end latencies in Room.
      */
     suspend fun testSubscriptionNodes(
         subscriptionId: Long,
@@ -92,7 +93,7 @@ class RealDelayTester(private val context: Context) {
     }
 
     /**
-     * Measures real end-to-end outbound HTTP 204 delay through Xray core.
+     * Measures real end-to-end outbound HTTP 204 delay through Xray core via interruptible JNI wrapper.
      * Never reports 0 ms or fake TCP-only pings.
      * Returns latency in ms (> 0) or ServerNodeEntity.LATENCY_TIMEOUT (-1) on timeout/error.
      */
@@ -112,10 +113,14 @@ class RealDelayTester(private val context: Context) {
             return@withContext ServerNodeEntity.LATENCY_TIMEOUT
         }
 
-        val probeUrls = listOf(AppConfig.HEALTH_CHECK_URL, AppConfig.FALLBACK_HEALTH_CHECK_URL)
-        for (url in probeUrls) {
-            val result = withTimeoutOrNull(SINGLE_PROBE_TIMEOUT_MS) {
-                xrayHelper.measureOutboundDelay(
+        val probes = listOf(
+            AppConfig.HEALTH_CHECK_URL to PRIMARY_PROBE_TIMEOUT_MS,
+            AppConfig.FALLBACK_HEALTH_CHECK_URL to FALLBACK_PROBE_TIMEOUT_MS
+        )
+
+        for ((url, timeoutMs) in probes) {
+            val result = withTimeoutOrNull(timeoutMs) {
+                xrayHelper.measureOutboundDelayAsync(
                     configJson = json,
                     testUrl = url,
                     nodeLabel = node.name
@@ -125,7 +130,7 @@ class RealDelayTester(private val context: Context) {
                 return@withContext result
             }
             if (result == null) {
-                LogBus.error("DelayTest", "[${node.name}] Probe timed out after ${SINGLE_PROBE_TIMEOUT_MS}ms ($url)")
+                LogBus.error("DelayTest", "[${node.name}] Probe timed out after ${timeoutMs}ms ($url)")
             }
         }
 

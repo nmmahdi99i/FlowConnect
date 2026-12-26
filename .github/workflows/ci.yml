@@ -31,10 +31,10 @@ jobs:
           chmod +x scripts/fetch_core_assets.sh
           ./scripts/fetch_core_assets.sh
 
-      - name: Assemble Debug APK
+      - name: Run Unit Tests & Assemble Debug APK
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v7

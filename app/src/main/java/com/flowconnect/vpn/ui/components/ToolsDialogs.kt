@@ -23,7 +23,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,17 +78,17 @@ fun SplitTunnelDialog(
                     FilterChip(
                         selected = mode == SplitTunnelMode.DISABLED,
                         onClick = { mode = SplitTunnelMode.DISABLED },
-                        label = { Text("Off", fontSize = 12.sp) }
+                        label = { Text(stringResource(R.string.settings_split_off), fontSize = 12.sp) }
                     )
                     FilterChip(
                         selected = mode == SplitTunnelMode.BYPASS_LIST,
                         onClick = { mode = SplitTunnelMode.BYPASS_LIST },
-                        label = { Text("Bypass", fontSize = 12.sp) }
+                        label = { Text(stringResource(R.string.settings_split_bypass), fontSize = 12.sp) }
                     )
                     FilterChip(
                         selected = mode == SplitTunnelMode.ONLY_LIST,
                         onClick = { mode = SplitTunnelMode.ONLY_LIST },
-                        label = { Text("VPN Only", fontSize = 12.sp) }
+                        label = { Text(stringResource(R.string.settings_split_only), fontSize = 12.sp) }
                     )
                 }
 
@@ -99,7 +98,7 @@ fun SplitTunnelDialog(
                         value = search,
                         onValueChange = { search = it },
                         singleLine = true,
-                        placeholder = { Text("Search apps…") },
+                        placeholder = { Text(stringResource(R.string.settings_search_apps)) },
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(8.dp))
@@ -189,7 +188,7 @@ fun DailyResetTimeDialog(
                 OutlinedTextField(
                     value = hourText,
                     onValueChange = { if (it.length <= 2 && it.all(Char::isDigit)) hourText = it },
-                    label = { Text("HH (00-23)") },
+                    label = { Text(stringResource(R.string.settings_hour_hint)) },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
@@ -197,7 +196,7 @@ fun DailyResetTimeDialog(
                 OutlinedTextField(
                     value = minuteText,
                     onValueChange = { if (it.length <= 2 && it.all(Char::isDigit)) minuteText = it },
-                    label = { Text("MM (00-59)") },
+                    label = { Text(stringResource(R.string.settings_minute_hint)) },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )

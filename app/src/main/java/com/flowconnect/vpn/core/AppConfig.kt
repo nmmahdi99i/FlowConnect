@@ -6,13 +6,18 @@ object AppConfig {
     const val TELEGRAM_HANDLE = "@MMDQb"
     const val TELEGRAM_URL = "https://t.me/MMDQb"
 
-    // Local Xray proxy ports
+    // Local Xray proxy ports & TUN parameters
     const val LOCAL_SOCKS_PORT = 10808
     const val LOCAL_HTTP_PORT = 10809
     const val LOCAL_DNS_PORT = 10853
     const val TUN_MTU = 1500
     const val TUN_ADDRESS_IPV4 = "10.0.0.2"
     const val TUN_DNS_IPV4 = "1.1.1.1"
+
+    // Strict VPN connection / teardown time budgets
+    const val CONNECT_TIMEOUT_MS = 12_000L
+    const val CONNECT_PROBE_TIMEOUT_MS = 5_000L
+    const val CORE_STOP_TIMEOUT_MS = 2_000L
 
     // Bulletproof Auto-Update defaults (04:32 AM + 0..8 min jitter window)
     const val DEFAULT_RESET_HOUR = 4

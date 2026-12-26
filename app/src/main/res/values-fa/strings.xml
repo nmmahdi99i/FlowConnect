@@ -13,9 +13,11 @@
     <string name="state_disconnected">برای اتصال لمس کنید</string>
     <string name="state_connecting">در حال اتصال…</string>
     <string name="state_connected">متصل</string>
+    <string name="state_reconnecting">در حال اتصال مجدد…</string>
     <string name="state_optimizing">در حال بهینه‌سازی مسیر…</string>
     <string name="state_updating_sub">در حال دریافت سرورهای جدید…</string>
     <string name="state_disconnecting">در حال قطع اتصال…</string>
+    <string name="state_tap_to_cancel">برای لغو لمس کنید</string>
 
     <!-- Switch Modes -->
     <string name="mode_auto_fastest">هوشمند</string>
@@ -30,23 +32,33 @@
     <string name="diag_sub_expired">حجم یا زمان اشتراک به پایان رسیده است</string>
     <string name="diag_sub_refreshing">ریست سرور تشخیص داده شد — در حال آپدیت مستقیم اشتراک…</string>
     <string name="diag_no_servers">برای شروع یک لینک اشتراک اضافه کنید</string>
+    <string name="diag_connect_failed">اتصال ناموفق بود: %1$s</string>
+    <string name="diag_vpn_permission_denied">مجوز اتصال VPN لغو شد</string>
 
     <!-- Subscription Card & Dialogs -->
     <string name="sub_add_title">افزودن اشتراک</string>
+    <string name="sub_edit_title">ویرایش اشتراک</string>
     <string name="sub_name_hint">نام پروفایل (اختیاری)</string>
     <string name="sub_url_hint">لینک سابسکریپشن یا کانفیگ</string>
     <string name="sub_backup_urls_hint">لینک‌های پشتیبان (هر خط یک لینک - اختیاری)</string>
     <string name="sub_paste_clipboard">جای‌گذاری</string>
     <string name="sub_save_and_update">ذخیره و همگام‌سازی</string>
+    <string name="sub_saving">در حال ذخیره و دریافت…</string>
     <string name="sub_update_now">آپدیت فوری</string>
     <string name="sub_remaining_data">%1$s باقی‌مانده</string>
     <string name="sub_remaining_days">%1$d روز باقی‌مانده</string>
     <string name="sub_unlimited">نامحدود</string>
     <string name="sub_last_updated">بروزرسانی: %1$s</string>
     <string name="sub_manage">مدیریت اشتراک‌ها</string>
+    <string name="sub_edit">ویرایش</string>
     <string name="sub_delete">حذف</string>
     <string name="sub_sync_success">%1$d سرور با موفقیت همگام‌سازی شد</string>
     <string name="sub_sync_failed">خطا در بروزرسانی اشتراک: %1$s</string>
+    <string name="sub_saved_retrying">ذخیره شد! دریافت اولیه ناموفق بود (%1$s) — تلاش مجدد خودکار فعال شد</string>
+    <string name="sub_retrying_in">تلاش مجدد آپدیت در %1$s…</string>
+    <string name="sub_retrying_cooldown">استراحت ۵ دقیقه‌ای — تلاش مجدد در %1$s…</string>
+    <string name="sub_paused_offline">اینترنت قطع است — در انتظار اتصال برای بروزرسانی</string>
+    <string name="sub_pending_sync">در انتظار همگام‌سازی</string>
 
     <!-- Server Sheet -->
     <string name="servers_title">لیست سرورها</string>
@@ -62,9 +74,15 @@
     <string name="settings_iran_direct_desc">باز شدن اپ‌های بانکی و سایت‌های داخلی بدون نیاز به قطع VPN</string>
     <string name="settings_split_tunnel">انتخاب اپلیکیشن‌ها (Split Tunneling)</string>
     <string name="settings_split_tunnel_desc">تعیین کنید کدام برنامه‌ها از VPN عبور کنند یا مستقیم باشند</string>
+    <string name="settings_split_off">خاموش</string>
+    <string name="settings_split_bypass">عبور مستقیم</string>
+    <string name="settings_split_only">فقط با VPN</string>
+    <string name="settings_search_apps">جستجوی برنامه…</string>
     <string name="settings_auto_update">آپدیت هوشمند ضدقطعی</string>
     <string name="settings_auto_update_desc">بروزرسانی مستقیم خارج از تونل و زمان‌بندی دقیق ریست روزانه</string>
     <string name="settings_daily_reset_time">ساعت ریست روزانه ساب</string>
+    <string name="settings_hour_hint">ساعت (00-23)</string>
+    <string name="settings_minute_hint">دقیقه (00-59)</string>
     <string name="settings_language">زبان برنامه</string>
     <string name="settings_theme">پوسته ظاهری</string>
     <string name="settings_theme_system">مطابق سیستم</string>

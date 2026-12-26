@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -71,6 +70,7 @@ fun ConnectOrb(
         targetValue = when (snapshot.connectionState) {
             ConnectionState.CONNECTED -> flowColors.connected
             ConnectionState.CONNECTING -> flowColors.connecting
+            ConnectionState.RECONNECTING,
             ConnectionState.OPTIMIZING,
             ConnectionState.UPDATING_SUB -> flowColors.optimizing
             ConnectionState.DISCONNECTING,
@@ -81,6 +81,7 @@ fun ConnectOrb(
     )
 
     val isBusy = snapshot.connectionState == ConnectionState.CONNECTING ||
+        snapshot.connectionState == ConnectionState.RECONNECTING ||
         snapshot.connectionState == ConnectionState.OPTIMIZING ||
         snapshot.connectionState == ConnectionState.UPDATING_SUB ||
         snapshot.connectionState == ConnectionState.DISCONNECTING
@@ -122,7 +123,7 @@ fun ConnectOrb(
             contentAlignment = Alignment.Center,
             modifier = Modifier.size(216.dp)
         ) {
-            // Outer breathing aura when connected or optimizing
+            // Outer breathing aura when connected or busy
             if (snapshot.isTunnelActive || isBusy) {
                 Box(
                     modifier = Modifier
@@ -140,7 +141,7 @@ fun ConnectOrb(
                 )
             }
 
-            // Progress arc ring while connecting / optimizing / syncing
+            // Progress arc ring while connecting / reconnecting / optimizing / syncing
             if (isBusy) {
                 Canvas(modifier = Modifier.size(182.dp)) {
                     drawArc(
@@ -196,7 +197,8 @@ fun ConnectOrb(
             ) {
                 val icon = when (snapshot.connectionState) {
                     ConnectionState.OPTIMIZING -> Icons.Rounded.AutoAwesome
-                    ConnectionState.UPDATING_SUB -> Icons.Rounded.Sync
+                    ConnectionState.UPDATING_SUB,
+                    ConnectionState.RECONNECTING -> Icons.Rounded.Sync
                     else -> Icons.Rounded.PowerSettingsNew
                 }
                 Icon(
@@ -214,6 +216,7 @@ fun ConnectOrb(
             ConnectionState.DISCONNECTED -> stringResource(R.string.state_disconnected)
             ConnectionState.CONNECTING -> stringResource(R.string.state_connecting)
             ConnectionState.CONNECTED -> stringResource(R.string.state_connected)
+            ConnectionState.RECONNECTING -> stringResource(R.string.state_reconnecting)
             ConnectionState.OPTIMIZING -> stringResource(R.string.state_optimizing)
             ConnectionState.UPDATING_SUB -> stringResource(R.string.state_updating_sub)
             ConnectionState.DISCONNECTING -> stringResource(R.string.state_disconnecting)
@@ -232,7 +235,7 @@ fun ConnectOrb(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Live speed & timer pill shown only while active (keeps idle home ultra-clean)
+        // Live speed & timer pill while active, or cancel hint while connecting
         if (snapshot.isTunnelActive) {
             Surface(
                 shape = RoundedCornerShape(50),
@@ -263,6 +266,13 @@ fun ConnectOrb(
                     )
                 }
             }
+        } else if (snapshot.connectionState == ConnectionState.CONNECTING) {
+            Text(
+                text = stringResource(R.string.state_tap_to_cancel),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.height(34.dp)
+            )
         } else {
             Spacer(modifier = Modifier.height(34.dp))
         }

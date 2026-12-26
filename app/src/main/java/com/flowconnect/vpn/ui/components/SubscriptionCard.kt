@@ -32,14 +32,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.flowconnect.vpn.R
 import com.flowconnect.vpn.data.local.entity.SubscriptionEntity
+import com.flowconnect.vpn.data.model.SubscriptionSyncStatus
 import com.flowconnect.vpn.ui.Formatters
 import com.flowconnect.vpn.ui.theme.LocalFlowColors
+import com.flowconnect.vpn.updater.AutoRefreshStatus
 
 @Composable
 fun SubscriptionCard(
     subscription: SubscriptionEntity?,
     serverCount: Int,
     isSyncing: Boolean,
+    autoRefreshStatus: AutoRefreshStatus = AutoRefreshStatus(),
     onAddClick: () -> Unit,
     onManageClick: () -> Unit,
     onSyncClick: () -> Unit,
@@ -78,11 +81,15 @@ fun SubscriptionCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = stringResource(R.string.sub_add_title),
-                    tint = MaterialTheme.colorScheme.primary
-                )
+                if (isSyncing) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = stringResource(R.string.sub_add_title),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         }
         return
@@ -90,6 +97,8 @@ fun SubscriptionCard(
 
     val remainingDays = Formatters.formatRemainingDays(subscription.expireTimestampSec)
     val hasTrafficInfo = subscription.totalBytes > 0L
+    val isThisSubAutoRefreshing = autoRefreshStatus.subscriptionId == subscription.id
+    val showSpinner = isSyncing || (isThisSubAutoRefreshing && autoRefreshStatus.status == SubscriptionSyncStatus.SYNCING)
 
     Surface(
         modifier = modifier
@@ -135,10 +144,10 @@ fun SubscriptionCard(
                 if (!subscription.primaryUrl.startsWith("manual://")) {
                     IconButton(
                         onClick = onSyncClick,
-                        enabled = !isSyncing,
+                        enabled = !showSpinner,
                         modifier = Modifier.size(34.dp)
                     ) {
-                        if (isSyncing) {
+                        if (showSpinner) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp
@@ -197,6 +206,7 @@ fun SubscriptionCard(
                         R.string.sub_last_updated,
                         Formatters.formatTimestampShort(subscription.lastUpdatedMillis)
                     )
+                    !subscription.primaryUrl.startsWith("manual://") -> stringResource(R.string.sub_pending_sync)
                     else -> stringResource(R.string.sub_unlimited)
                 }
 
@@ -222,8 +232,37 @@ fun SubscriptionCard(
                 )
             }
 
-            if (!subscription.lastUpdateError.isNullOrBlank()) {
+            // Live Auto-Refresh Backoff Countdown Status (10s -> 20s -> 40s -> 80s -> 160s -> 320s -> 5m -> 10s...)
+            if (isThisSubAutoRefreshing && autoRefreshStatus.status == SubscriptionSyncStatus.RETRYING) {
                 Spacer(modifier = Modifier.height(6.dp))
+                val countdown = Formatters.formatCountdown(autoRefreshStatus.remainingSeconds)
+                val retryLabel = if (autoRefreshStatus.isCooldownCycle) {
+                    stringResource(R.string.sub_retrying_cooldown, countdown)
+                } else {
+                    stringResource(R.string.sub_retrying_in, countdown)
+                }
+                Text(
+                    text = retryLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = flowColors.optimizing,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            } else if (isThisSubAutoRefreshing && autoRefreshStatus.status == SubscriptionSyncStatus.PAUSED_OFFLINE) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.sub_paused_offline),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = flowColors.optimizing,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (!subscription.lastUpdateError.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = stringResource(R.string.sub_sync_failed, subscription.lastUpdateError),
                     style = MaterialTheme.typography.labelSmall,

@@ -58,6 +58,17 @@ object Formatters {
         }
     }
 
+    fun formatCountdown(seconds: Long): String {
+        val clamped = seconds.coerceAtLeast(0L)
+        return if (clamped >= 60L) {
+            val mins = clamped / 60L
+            val secs = clamped % 60L
+            if (secs == 0L) "${mins}m" else "${mins}m ${secs}s"
+        } else {
+            "${clamped}s"
+        }
+    }
+
     fun formatTime24(hour: Int, minute: Int): String {
         return String.format(Locale.US, "%02d:%02d", hour.coerceIn(0, 23), minute.coerceIn(0, 59))
     }

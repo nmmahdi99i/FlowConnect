@@ -4,22 +4,15 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import com.flowconnect.vpn.FlowConnectApp
 import com.flowconnect.vpn.core.AppConfig
 import com.flowconnect.vpn.core.LogBus
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
@@ -29,12 +22,9 @@ object ExactUpdateScheduler {
     private const val ALARM_REQUEST_CODE = 4301
     private const val PERIODIC_WORK_NAME = "flowconnect_periodic_sub_sync"
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    @Volatile
-    private var networkCallbackRegistered = false
-
     /**
-     * Schedules Layer 1 (Exact Daily Reset Alarm with jitter) and Layer 2 (Periodic WorkManager).
+     * Schedules Layer 1 (Exact Daily Reset Alarm with jitter), Layer 2 (Periodic WorkManager),
+     * and Layer 3 (Physical Network Recovery callback wired to SubscriptionAutoRefreshManager).
      */
     fun scheduleAll(context: Context, resetHour: Int, resetMinute: Int, dailyEnabled: Boolean) {
         if (dailyEnabled) {
@@ -80,7 +70,9 @@ object ExactUpdateScheduler {
                 )
             )
         } catch (e: SecurityException) {
-            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
+            runCatching {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
+            }
             LogBus.error("Scheduler", "Exact alarm fallback used: ${e.message}")
         }
     }
@@ -102,47 +94,26 @@ object ExactUpdateScheduler {
             .setConstraints(constraints)
             .build()
 
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            PERIODIC_WORK_NAME,
-            ExistingPeriodicWorkPolicy.KEEP,
-            request
-        )
+        runCatching {
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                PERIODIC_WORK_NAME,
+                ExistingPeriodicWorkPolicy.KEEP,
+                request
+            )
+        }.onFailure {
+            LogBus.error("Scheduler", "Failed to enqueue WorkManager periodic sync: ${it.message}")
+        }
     }
 
     /**
-     * Layer 3: Whenever physical internet returns (e.g. phone wakes up after being offline at 04:30),
-     * checks if any subscription is stale past today's reset window and syncs immediately.
+     * Layer 3: Whenever physical internet returns (Wi-Fi/Cellular), immediately notifies
+     * SubscriptionAutoRefreshManager to reset any paused backoff and sync stale subscriptions.
      */
     fun registerNetworkRecoveryMonitor(context: Context) {
-        if (networkCallbackRegistered) return
-        val appContext = context.applicationContext
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
-
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                scope.launch {
-                    val manager = SubscriptionFallbackManager(appContext)
-                    val synced = manager.syncAllDueSubscriptions(
-                        force = false,
-                        triggeredByResetOrWatchdog = true
-                    )
-                    if (synced > 0) {
-                        LogBus.info("NetRecovery", "Physical internet restored -> synced $synced stale subscription(s)")
-                    }
-                }
+        DirectNetworkClient.ensurePhysicalNetworkTracker(context.applicationContext) {
+            runCatching {
+                FlowConnectApp.instance.autoRefreshManager.onPhysicalNetworkAvailable()
             }
-        }
-
-        runCatching {
-            cm.registerNetworkCallback(request, callback)
-            networkCallbackRegistered = true
-        }.onFailure {
-            LogBus.error("NetRecovery", "Failed to register network callback: ${it.message}")
         }
     }
 

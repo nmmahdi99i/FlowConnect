@@ -45,12 +45,11 @@ class FlowTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val snap = VpnRuntimeState.current
-        if (snap.isTunnelActive || snap.connectionState == ConnectionState.CONNECTING) {
+        if (snap.canDisconnect) {
             VpnController.stop(this)
             return
         }
 
-        // If user hasn't granted OS VPN permission yet, open MainActivity cleanly
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
             val appIntent = Intent(this, MainActivity::class.java).apply {
@@ -84,7 +83,18 @@ class FlowTileService : TileService() {
                     tile.subtitle = snap.activeServer?.name ?: getString(R.string.state_connected)
                 }
             }
-            ConnectionState.CONNECTING,
+            ConnectionState.CONNECTING -> {
+                tile.state = Tile.STATE_ACTIVE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    tile.subtitle = getString(R.string.state_connecting)
+                }
+            }
+            ConnectionState.RECONNECTING -> {
+                tile.state = Tile.STATE_ACTIVE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    tile.subtitle = getString(R.string.state_reconnecting)
+                }
+            }
             ConnectionState.OPTIMIZING,
             ConnectionState.UPDATING_SUB -> {
                 tile.state = Tile.STATE_ACTIVE

@@ -18,6 +18,8 @@ object XrayConfigGenerator {
 
     private val gson = GsonBuilder().disableHtmlEscaping().create()
 
+    private const val IRAN_DIRECT_DNS = "178.22.122.100"
+
     private val builtinIranDomains = listOf(
         "domain:ir",
         "domain:shaparak.ir",
@@ -86,14 +88,14 @@ object XrayConfigGenerator {
     }
 
     /**
-     * Pure JVM-testable Xray JSON generator.
+     * Pure JVM-testable Xray JSON generator conforming strictly to Xray-core v26 schema.
      *
      * When [forDelayTestOnly] is true, builds a clean minimal config (log + outbounds only,
      * no inbounds/ports/routing/fakedns) ideal for Libv2ray.measureOutboundDelay().
      *
      * When [forDelayTestOnly] is false, builds a full tunnel config INCLUDING Xray-core's
-     * native `protocol: "tun"` inbound so AndroidLibXrayLite (`xray.tun.fd`) forwards all
-     * `tun0` packets directly through Xray!
+     * native `protocol: "tun"` inbound (`xray.tun.fd`), `dns-out` DNS interception, and
+     * clean TCP/UDP routing rules with zero invalid fields or missing asset references.
      */
     fun generateConfigJson(
         node: ServerNodeEntity,
@@ -109,14 +111,19 @@ object XrayConfigGenerator {
             addProperty("loglevel", if (!forDelayTestOnly && settings.proModeEnabled) "warning" else "error")
         })
 
-        // 2. Outbounds (proxy first — default outbound for both tunnel & measureOutboundDelay)
+        // 2. Outbounds ("proxy" FIRST so it is Xray's default outbound)
         val outbounds = JsonArray()
         val useFragment = settings.fragmentEnabled
         val proxyOutbound = buildProxyOutbound(node, settings, useFragment)
             ?: throw IllegalArgumentException("Unsupported or malformed server URI: ${node.protocol}")
         outbounds.add(proxyOutbound)
 
-        if (useFragment) {
+        val proxyUsesFragment = proxyOutbound
+            .getAsJsonObject("streamSettings")
+            ?.getAsJsonObject("sockopt")
+            ?.get("dialerProxy")?.asString == "fragment"
+
+        if (proxyUsesFragment) {
             outbounds.add(buildFragmentOutbound(settings))
         }
 
@@ -125,7 +132,7 @@ object XrayConfigGenerator {
             return gson.toJson(root)
         }
 
-        // 3. Stats & Policy (live traffic counters + connection timeouts matching v2rayNG)
+        // 3. Stats & Policy (live traffic counters + v2rayNG-aligned timeouts)
         root.add("stats", JsonObject())
         root.add("policy", JsonObject().apply {
             add("levels", JsonObject().apply {
@@ -142,7 +149,7 @@ object XrayConfigGenerator {
             })
         })
 
-        // 4. Optional FakeDNS pool (must accompany "fakedns" DNS server)
+        // 4. Optional FakeDNS pool (strictly paired with "fakedns" DNS server & sniffing)
         if (settings.fakeDnsEnabled) {
             root.add("fakedns", JsonArray().apply {
                 add(JsonObject().apply {
@@ -158,7 +165,7 @@ object XrayConfigGenerator {
         // 6. Inbounds (Native Xray TUN inbound + local SOCKS5 & HTTP proxies)
         root.add("inbounds", buildInbounds(settings))
 
-        // 7. Direct & Block outbounds
+        // 7. Direct, Block & DNS-Out outbounds
         outbounds.add(JsonObject().apply {
             addProperty("tag", "direct")
             addProperty("protocol", "freedom")
@@ -177,6 +184,11 @@ object XrayConfigGenerator {
             })
         })
 
+        outbounds.add(JsonObject().apply {
+            addProperty("tag", "dns-out")
+            addProperty("protocol", "dns")
+        })
+
         root.add("outbounds", outbounds)
 
         // 8. Routing
@@ -190,11 +202,16 @@ object XrayConfigGenerator {
         if (settings.fakeDnsEnabled) {
             servers.add("fakedns")
         }
+        // DoH over TCP works through proxy even when remote server does not relay UDP,
+        // with plain 1.1.1.1 & 8.8.8.8 as fast standard resolvers.
+        servers.add("https://1.1.1.1/dns-query")
         servers.add("1.1.1.1")
         servers.add("8.8.8.8")
+
         if (settings.iranDirectEnabled) {
             servers.add(JsonObject().apply {
-                addProperty("address", "178.22.122.100")
+                addProperty("address", IRAN_DIRECT_DNS)
+                addProperty("skipFallback", true)
                 add("domains", JsonArray().apply {
                     if (hasGeoSite) add("geosite:ir")
                     add("domain:ir")
@@ -203,6 +220,7 @@ object XrayConfigGenerator {
         }
 
         return JsonObject().apply {
+            addProperty("tag", "dns-module")
             add("servers", servers)
             addProperty("queryStrategy", "UseIPv4")
         }
@@ -223,9 +241,10 @@ object XrayConfigGenerator {
             addProperty("routeOnly", false)
         }
 
-        // CRITICAL: Native Xray TUN inbound consumes xray.tun.fd set by libv2ray.startLoop(json, tunFd)
+        // Native Xray TUN inbound consumes xray.tun.fd passed via CoreController.startLoop(json, tunFd)
         val tunInbound = JsonObject().apply {
             addProperty("tag", "tun")
+            addProperty("port", 0)
             addProperty("protocol", "tun")
             add("settings", JsonObject().apply {
                 addProperty("name", "xray0")
@@ -277,10 +296,10 @@ object XrayConfigGenerator {
                     addProperty("interval", settings.fragmentInterval.ifBlank { "10-20" })
                 })
             })
+            // Note: Do NOT set "mark" (SO_MARK requires CAP_NET_ADMIN/root on Android and fails with EPERM).
             add("streamSettings", JsonObject().apply {
                 add("sockopt", JsonObject().apply {
                     addProperty("tcpNoDelay", true)
-                    addProperty("mark", 255)
                 })
             })
         }
@@ -293,7 +312,30 @@ object XrayConfigGenerator {
     ): JsonObject {
         val rules = JsonArray()
 
-        // Bypass LAN / Private IPs
+        // 1. Intercept all TUN port-53 DNS queries into Xray's built-in DNS engine (supports FakeDNS & Iran DNS)
+        rules.add(JsonObject().apply {
+            addProperty("type", "field")
+            add("inboundTag", JsonArray().apply { add("tun") })
+            addProperty("port", 53)
+            addProperty("outboundTag", "dns-out")
+        })
+
+        // 2. Route Xray's own Iran DNS queries direct, and remote DNS queries through proxy (blocks ISP DNS hijack)
+        if (settings.iranDirectEnabled) {
+            rules.add(JsonObject().apply {
+                addProperty("type", "field")
+                add("inboundTag", JsonArray().apply { add("dns-module") })
+                add("ip", JsonArray().apply { add(IRAN_DIRECT_DNS) })
+                addProperty("outboundTag", "direct")
+            })
+        }
+        rules.add(JsonObject().apply {
+            addProperty("type", "field")
+            add("inboundTag", JsonArray().apply { add("dns-module") })
+            addProperty("outboundTag", "proxy")
+        })
+
+        // 3. Bypass LAN / Private IPs
         if (settings.bypassLanEnabled) {
             rules.add(JsonObject().apply {
                 addProperty("type", "field")
@@ -308,7 +350,7 @@ object XrayConfigGenerator {
             })
         }
 
-        // Direct Domestic Traffic (Iran)
+        // 4. Direct Domestic Traffic (Iran)
         if (settings.iranDirectEnabled) {
             rules.add(JsonObject().apply {
                 addProperty("type", "field")
@@ -328,10 +370,10 @@ object XrayConfigGenerator {
             }
         }
 
-        // Default catch-all to proxy
+        // 5. Catch-all TCP & UDP traffic -> proxy (valid Xray schema; never uses invalid port 0)
         rules.add(JsonObject().apply {
             addProperty("type", "field")
-            addProperty("port", "0-65535")
+            addProperty("network", "tcp,udp")
             addProperty("outboundTag", "proxy")
         })
 
@@ -383,13 +425,15 @@ object XrayConfigGenerator {
         }
 
         val streamSettings = buildStreamSettingsFromUri(uri, node.address, useFragment, defaultSecurity = "none")
+        val security = streamSettings.get("security")?.asString.orEmpty()
 
         return JsonObject().apply {
             addProperty("tag", "proxy")
             addProperty("protocol", "vless")
             add("settings", JsonObject().apply { add("vnext", vnext) })
             add("streamSettings", streamSettings)
-            if (settings.muxEnabled && flow.isBlank()) {
+            // XTLS Vision / Reality do not combine with Mux
+            if (settings.muxEnabled && flow.isBlank() && security != "reality") {
                 add("mux", buildMuxObject())
             }
         }
@@ -414,13 +458,14 @@ object XrayConfigGenerator {
         }
 
         val streamSettings = buildStreamSettingsFromUri(uri, node.address, useFragment, defaultSecurity = "tls")
+        val security = streamSettings.get("security")?.asString.orEmpty()
 
         return JsonObject().apply {
             addProperty("tag", "proxy")
             addProperty("protocol", "trojan")
             add("settings", JsonObject().apply { add("servers", servers) })
             add("streamSettings", streamSettings)
-            if (settings.muxEnabled) {
+            if (settings.muxEnabled && security != "reality") {
                 add("mux", buildMuxObject())
             }
         }
@@ -646,9 +691,6 @@ object XrayConfigGenerator {
                     addProperty("path", path.ifBlank { "/" })
                     if (hostHeader.isNotBlank()) {
                         addProperty("host", hostHeader)
-                        add("headers", JsonObject().apply {
-                            addProperty("Host", hostHeader)
-                        })
                     }
                 })
             }
