@@ -33,6 +33,7 @@
     <string name="diag_sub_refreshing">ریست سرور تشخیص داده شد — در حال آپدیت مستقیم اشتراک…</string>
     <string name="diag_no_servers">برای شروع یک لینک اشتراک اضافه کنید</string>
     <string name="diag_connect_failed">اتصال ناموفق بود: %1$s</string>
+    <string name="diag_copied">متن کامل خطا کپی شد</string>
     <string name="diag_vpn_permission_denied">مجوز اتصال VPN لغو شد</string>
 
     <!-- Subscription Card & Dialogs -->

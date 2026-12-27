@@ -50,6 +50,9 @@ class XrayCoreController(
     private val pendingStats = mutableMapOf<String, Long>()
 
     companion object {
+        const val DELAY_RESULT_TIMEOUT = -1
+        const val DELAY_RESULT_CONFIG_ERROR = -2
+
         private val envInitialized = AtomicBoolean(false)
         private val threadCounter = AtomicInteger(1)
 
@@ -250,7 +253,9 @@ class XrayCoreController(
 
     /**
      * Interruptible real end-to-end HTTP 204 outbound delay via Libv2ray.measureOutboundDelay().
-     * Never returns 0 ms or fake pings. Returns > 0 on success or -1 on timeout/failure.
+     * Never returns 0 ms or fake pings.
+     * Returns > 0 on success, [DELAY_RESULT_CONFIG_ERROR] (-2) on Xray config parse/build error,
+     * or [DELAY_RESULT_TIMEOUT] (-1) on network timeout/failure.
      */
     suspend fun measureOutboundDelayAsync(
         configJson: String,
@@ -274,12 +279,35 @@ class XrayCoreController(
                 ms
             } else {
                 LogBus.error("DelayTest", "[$nodeLabel] measureOutboundDelay returned $ms for $testUrl")
-                -1
+                DELAY_RESULT_TIMEOUT
             }
         } catch (e: Throwable) {
-            val cause = e.cause ?: e
-            LogBus.error("DelayTest", "[$nodeLabel] measureOutboundDelay failed ($testUrl): ${cause.message}")
-            -1
+            val detail = buildFullErrorDetail(e)
+            val isConfigError = detail.contains("config error", ignoreCase = true) ||
+                detail.contains("infra/conf", ignoreCase = true) ||
+                detail.contains("failed to parse", ignoreCase = true) ||
+                detail.contains("failed to build", ignoreCase = true)
+            if (isConfigError) {
+                LogBus.error("DelayTest", "[$nodeLabel] Xray CONFIG ERROR ($testUrl): $detail")
+                DELAY_RESULT_CONFIG_ERROR
+            } else {
+                LogBus.error("DelayTest", "[$nodeLabel] measureOutboundDelay failed ($testUrl): $detail")
+                DELAY_RESULT_TIMEOUT
+            }
         }
+    }
+
+    private fun buildFullErrorDetail(t: Throwable): String {
+        val parts = mutableListOf<String>()
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 5) {
+            val msg = cur.message?.trim().orEmpty()
+            val entry = if (msg.isNotEmpty()) "${cur.javaClass.simpleName}: $msg" else cur.javaClass.simpleName
+            if (parts.lastOrNull() != entry) parts.add(entry)
+            cur = cur.cause
+            depth++
+        }
+        return parts.joinToString(" -> ")
     }
 }

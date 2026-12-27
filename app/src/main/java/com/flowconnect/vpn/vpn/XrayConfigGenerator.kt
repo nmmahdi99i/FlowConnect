@@ -6,19 +6,92 @@ import com.flowconnect.vpn.data.local.entity.ServerNodeEntity
 import com.flowconnect.vpn.data.model.ProtocolType
 import com.flowconnect.vpn.data.preferences.UserSettings
 import com.flowconnect.vpn.updater.ConfigLinkParser
-import com.flowconnect.vpn.updater.ConfigLinkParser.optInt
-import com.flowconnect.vpn.updater.ConfigLinkParser.optString
 import com.flowconnect.vpn.updater.ParsedProxyUri
-import com.google.gson.GsonBuilder
-import com.google.gson.JsonArray
-import com.google.gson.JsonObject
-import com.google.gson.JsonParser
+import org.json.JSONArray
+import org.json.JSONObject
 
+/**
+ * Generates Xray-core v26.12+ compliant JSON configurations using org.json directly
+ * (zero reflection / zero Gson model serialization -> 100% immune to R8 minification).
+ *
+ * Strictly conforms to Xray-core v26.12.22 schema:
+ * - Flat outbound `settings` (legacy `vnext` and `servers` were removed in Xray PR #7505).
+ * - Never emits removed `"allowInsecure": true` in `tlsSettings`; supports `pcs` & `vcn`.
+ * - Normalizes REALITY `publicKey` (RawURLEncoding Base64), `shortId` (even hex <= 16),
+ *   `spiderX` (leading `/`), and validates `fingerprint` against Xray's uTLS whitelist.
+ * - Emits VLESS `flow` ONLY for `xtls-rprx-vision` / `xtls-rprx-vision-udp443` on `tcp`+`tls`/`reality`.
+ * - Uses modern `settings.multiplex` (`maxInnerConns`) instead of legacy top-level `mux`.
+ * - Uses modern `freedom` `sockopt.domainStrategy` & `firewall` block rule (zero deprecation warnings).
+ */
 object XrayConfigGenerator {
 
-    private val gson = GsonBuilder().disableHtmlEscaping().create()
-
     private const val IRAN_DIRECT_DNS = "178.22.122.100"
+
+    private val VALID_UTLS_FINGERPRINTS = setOf(
+        "chrome",
+        "firefox",
+        "safari",
+        "ios",
+        "android",
+        "edge",
+        "360",
+        "qq",
+        "random",
+        "randomized",
+        "randomizednoalpn"
+    )
+
+    private val VALID_VLESS_FLOWS = setOf(
+        "xtls-rprx-vision",
+        "xtls-rprx-vision-udp443"
+    )
+
+    private val VALID_XHTTP_MODES = setOf(
+        "auto",
+        "packet-up",
+        "stream-up",
+        "stream-one"
+    )
+
+    private val VALID_VMESS_SECURITIES = setOf(
+        "auto",
+        "aes-128-gcm",
+        "chacha20-poly1305",
+        "none",
+        "zero"
+    )
+
+    private val VALID_SHADOWSOCKS_CIPHERS = setOf(
+        "aes-128-gcm",
+        "aead_aes_128_gcm",
+        "aes-256-gcm",
+        "aead_aes_256_gcm",
+        "chacha20-poly1305",
+        "aead_chacha20_poly1305",
+        "chacha20-ietf-poly1305",
+        "xchacha20-poly1305",
+        "aead_xchacha20_poly1305",
+        "xchacha20-ietf-poly1305",
+        "2022-blake3-aes-128-gcm",
+        "2022-blake3-aes-256-gcm",
+        "2022-blake3-chacha20-poly1305"
+    )
+
+    private val DUMMY_REMARK_HINTS = listOf(
+        "gb left",
+        "mb left",
+        "tb left",
+        "expire",
+        "expired",
+        "traffic",
+        "remaining",
+        "reset",
+        "باقی",
+        "حجم",
+        "انقضا",
+        "ترافیک",
+        "اطلاع"
+    )
 
     private val builtinIranDomains = listOf(
         "domain:ir",
@@ -59,6 +132,58 @@ object XrayConfigGenerator {
     )
 
     /**
+     * Detects dummy subscription info nodes (e.g., "28102-88.44GB Left" pointing to 127.0.0.1 / 0.0.0.0
+     * or invalid ports/hosts) so Auto-Fastest and ping sweeps skip them cleanly.
+     */
+    fun isDummyInfoNode(node: ServerNodeEntity): Boolean {
+        val host = node.address.trim().lowercase()
+        if (host.isBlank() || node.port !in 1..65535) return true
+        if (isLoopbackOrUnspecifiedHost(host)) return true
+
+        val lowerName = node.name.lowercase()
+        if (DUMMY_REMARK_HINTS.any { lowerName.contains(it) }) {
+            // Confirm it also looks synthetic (e.g. non-standard UUID, port 1/80/443 on private/test host, or unbuildable)
+            if (isPrivateOrLocalAddress(host) || host == "example.com" || host.endsWith(".invalid")) {
+                return true
+            }
+            if (node.protocol == ProtocolType.VLESS) {
+                val uri = ConfigLinkParser.parseProxyUri(node.rawUri) ?: return true
+                val uid = uri.userInfo.trim()
+                if (uid.length < 8 || uid.all { it == '0' || it == '-' }) return true
+                val sec = uri.getQueryParameter("security")?.lowercase().orEmpty()
+                val enc = uri.getQueryParameter("encryption")?.lowercase().orEmpty()
+                if ((sec.isBlank() || sec == "none") && (enc.isBlank() || enc == "none")) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Returns true iff [node] is NOT a dummy info node AND produces a valid Xray v26.12+ outbound
+     * (also rejecting plaintext VLESS/Trojan on public addresses which Xray v26.12 prohibits).
+     */
+    fun isUsableProxyNode(node: ServerNodeEntity): Boolean {
+        if (isDummyInfoNode(node)) return false
+        val outbound = buildProxyOutbound(node, UserSettings(), useFragment = false) ?: return false
+
+        val protocol = outbound.optString("protocol")
+        val settings = outbound.optJSONObject("settings") ?: return false
+        val stream = outbound.optJSONObject("streamSettings")
+        val security = stream?.optString("security").orEmpty()
+
+        if ((protocol == "vless" || protocol == "trojan") && (security.isBlank() || security == "none")) {
+            val enc = settings.optString("encryption")
+            val hasVlessEnc = protocol == "vless" && enc.isNotBlank() && enc != "none"
+            if (!hasVlessEnc && !isPrivateOrLocalAddress(node.address)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
      * Generates a complete Xray configuration JSON for Android runtime.
      * Guarantees geo assets are extracted BEFORE checking hasGeoIp / hasGeoSite.
      */
@@ -88,7 +213,7 @@ object XrayConfigGenerator {
     }
 
     /**
-     * Pure JVM-testable Xray JSON generator conforming strictly to Xray-core v26 schema.
+     * Pure JVM-testable Xray JSON generator conforming strictly to Xray-core v26.12+ schema.
      *
      * When [forDelayTestOnly] is true, builds a clean minimal config (log + outbounds only,
      * no inbounds/ports/routing/fakedns) ideal for Libv2ray.measureOutboundDelay().
@@ -104,202 +229,209 @@ object XrayConfigGenerator {
         hasGeoSite: Boolean = false,
         forDelayTestOnly: Boolean = false
     ): String {
-        val root = JsonObject()
+        val root = JSONObject()
 
         // 1. Log
-        root.add("log", JsonObject().apply {
-            addProperty("loglevel", if (!forDelayTestOnly && settings.proModeEnabled) "warning" else "error")
+        root.put("log", JSONObject().apply {
+            put("loglevel", if (!forDelayTestOnly && settings.proModeEnabled) "warning" else "error")
         })
 
         // 2. Outbounds ("proxy" FIRST so it is Xray's default outbound)
-        val outbounds = JsonArray()
+        val outbounds = JSONArray()
         val useFragment = settings.fragmentEnabled
         val proxyOutbound = buildProxyOutbound(node, settings, useFragment)
             ?: throw IllegalArgumentException("Unsupported or malformed server URI: ${node.protocol}")
-        outbounds.add(proxyOutbound)
+        outbounds.put(proxyOutbound)
 
         val proxyUsesFragment = proxyOutbound
-            .getAsJsonObject("streamSettings")
-            ?.getAsJsonObject("sockopt")
-            ?.get("dialerProxy")?.asString == "fragment"
+            .optJSONObject("streamSettings")
+            ?.optJSONObject("sockopt")
+            ?.optString("dialerProxy") == "fragment"
 
         if (proxyUsesFragment) {
-            outbounds.add(buildFragmentOutbound(settings))
+            outbounds.put(buildFragmentOutbound(settings))
         }
 
         if (forDelayTestOnly) {
-            root.add("outbounds", outbounds)
-            return gson.toJson(root)
+            root.put("outbounds", outbounds)
+            return root.toString()
         }
 
         // 3. Stats & Policy (live traffic counters + v2rayNG-aligned timeouts)
-        root.add("stats", JsonObject())
-        root.add("policy", JsonObject().apply {
-            add("levels", JsonObject().apply {
-                add("8", JsonObject().apply {
-                    addProperty("handshake", 4)
-                    addProperty("connIdle", 300)
-                    addProperty("uplinkOnly", 1)
-                    addProperty("downlinkOnly", 1)
+        root.put("stats", JSONObject())
+        root.put("policy", JSONObject().apply {
+            put("levels", JSONObject().apply {
+                put("8", JSONObject().apply {
+                    put("handshake", 4)
+                    put("connIdle", 300)
+                    put("uplinkOnly", 1)
+                    put("downlinkOnly", 1)
                 })
             })
-            add("system", JsonObject().apply {
-                addProperty("statsOutboundUplink", true)
-                addProperty("statsOutboundDownlink", true)
+            put("system", JSONObject().apply {
+                put("statsOutboundUplink", true)
+                put("statsOutboundDownlink", true)
             })
         })
 
         // 4. Optional FakeDNS pool (strictly paired with "fakedns" DNS server & sniffing)
         if (settings.fakeDnsEnabled) {
-            root.add("fakedns", JsonArray().apply {
-                add(JsonObject().apply {
-                    addProperty("ipPool", "198.18.0.0/15")
-                    addProperty("poolSize", 65535)
+            root.put("fakedns", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("ipPool", "198.18.0.0/15")
+                    put("poolSize", 65535)
                 })
             })
         }
 
         // 5. DNS
-        root.add("dns", buildDnsConfig(settings, hasGeoSite))
+        root.put("dns", buildDnsConfig(settings, hasGeoSite))
 
         // 6. Inbounds (Native Xray TUN inbound + local SOCKS5 & HTTP proxies)
-        root.add("inbounds", buildInbounds(settings))
+        root.put("inbounds", buildInbounds(settings))
 
-        // 7. Direct, Block & DNS-Out outbounds
-        outbounds.add(JsonObject().apply {
-            addProperty("tag", "direct")
-            addProperty("protocol", "freedom")
-            add("settings", JsonObject().apply {
-                addProperty("domainStrategy", "UseIP")
-            })
-        })
-
-        outbounds.add(JsonObject().apply {
-            addProperty("tag", "block")
-            addProperty("protocol", "blackhole")
-            add("settings", JsonObject().apply {
-                add("response", JsonObject().apply {
-                    addProperty("type", "http")
+        // 7. Direct, Block & DNS-Out outbounds (modern Xray v26.12 schema, zero deprecation warnings)
+        outbounds.put(JSONObject().apply {
+            put("tag", "direct")
+            put("protocol", "freedom")
+            put("settings", JSONObject())
+            put("streamSettings", JSONObject().apply {
+                put("sockopt", JSONObject().apply {
+                    put("domainStrategy", "UseIP")
                 })
             })
         })
 
-        outbounds.add(JsonObject().apply {
-            addProperty("tag", "dns-out")
-            addProperty("protocol", "dns")
+        outbounds.put(JSONObject().apply {
+            put("tag", "block")
+            put("protocol", "freedom")
+            put("settings", JSONObject().apply {
+                put("firewall", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("action", "block")
+                        put("reply", JSONObject().apply {
+                            put("type", "http")
+                        })
+                    })
+                })
+            })
         })
 
-        root.add("outbounds", outbounds)
+        outbounds.put(JSONObject().apply {
+            put("tag", "dns-out")
+            put("protocol", "dns")
+        })
+
+        root.put("outbounds", outbounds)
 
         // 8. Routing
-        root.add("routing", buildRoutingConfig(settings, hasGeoIp, hasGeoSite))
+        root.put("routing", buildRoutingConfig(settings, hasGeoIp, hasGeoSite))
 
-        return gson.toJson(root)
+        return root.toString()
     }
 
-    private fun buildDnsConfig(settings: UserSettings, hasGeoSite: Boolean): JsonObject {
-        val servers = JsonArray()
+    private fun buildDnsConfig(settings: UserSettings, hasGeoSite: Boolean): JSONObject {
+        val servers = JSONArray()
         if (settings.fakeDnsEnabled) {
-            servers.add("fakedns")
+            servers.put("fakedns")
         }
         // DoH over TCP works through proxy even when remote server does not relay UDP,
         // with plain 1.1.1.1 & 8.8.8.8 as fast standard resolvers.
-        servers.add("https://1.1.1.1/dns-query")
-        servers.add("1.1.1.1")
-        servers.add("8.8.8.8")
+        servers.put("https://1.1.1.1/dns-query")
+        servers.put("1.1.1.1")
+        servers.put("8.8.8.8")
 
         if (settings.iranDirectEnabled) {
-            servers.add(JsonObject().apply {
-                addProperty("address", IRAN_DIRECT_DNS)
-                addProperty("skipFallback", true)
-                add("domains", JsonArray().apply {
-                    if (hasGeoSite) add("geosite:ir")
-                    add("domain:ir")
+            servers.put(JSONObject().apply {
+                put("address", IRAN_DIRECT_DNS)
+                put("skipFallback", true)
+                put("domains", JSONArray().apply {
+                    if (hasGeoSite) put("geosite:ir")
+                    put("domain:ir")
                 })
             })
         }
 
-        return JsonObject().apply {
-            addProperty("tag", "dns-module")
-            add("servers", servers)
-            addProperty("queryStrategy", "UseIPv4")
+        return JSONObject().apply {
+            put("tag", "dns-module")
+            put("servers", servers)
+            put("queryStrategy", "UseIPv4")
         }
     }
 
-    private fun buildInbounds(settings: UserSettings): JsonArray {
+    private fun buildInbounds(settings: UserSettings): JSONArray {
         val listenAddress = if (settings.allowLanShare) "0.0.0.0" else "127.0.0.1"
-        val destOverride = JsonArray().apply {
-            add("http")
-            add("tls")
-            add("quic")
-            if (settings.fakeDnsEnabled) add("fakedns")
-        }
 
-        fun makeSniffing(): JsonObject = JsonObject().apply {
-            addProperty("enabled", true)
-            add("destOverride", destOverride.deepCopy())
-            addProperty("routeOnly", false)
+        fun makeSniffing(): JSONObject = JSONObject().apply {
+            put("enabled", true)
+            put("destOverride", JSONArray().apply {
+                put("http")
+                put("tls")
+                put("quic")
+                if (settings.fakeDnsEnabled) put("fakedns")
+            })
+            put("routeOnly", false)
         }
 
         // Native Xray TUN inbound consumes xray.tun.fd passed via CoreController.startLoop(json, tunFd)
-        val tunInbound = JsonObject().apply {
-            addProperty("tag", "tun")
-            addProperty("port", 0)
-            addProperty("protocol", "tun")
-            add("settings", JsonObject().apply {
-                addProperty("name", "xray0")
-                addProperty("MTU", AppConfig.TUN_MTU)
-                addProperty("userLevel", 8)
+        val tunInbound = JSONObject().apply {
+            put("tag", "tun")
+            put("port", 0)
+            put("protocol", "tun")
+            put("settings", JSONObject().apply {
+                put("name", "xray0")
+                put("MTU", AppConfig.TUN_MTU)
+                put("userLevel", 8)
             })
-            add("sniffing", makeSniffing())
+            put("sniffing", makeSniffing())
         }
 
-        val socksInbound = JsonObject().apply {
-            addProperty("tag", "socks-in")
-            addProperty("port", AppConfig.LOCAL_SOCKS_PORT)
-            addProperty("listen", listenAddress)
-            addProperty("protocol", "socks")
-            add("settings", JsonObject().apply {
-                addProperty("auth", "noauth")
-                addProperty("udp", true)
-                addProperty("userLevel", 8)
+        val socksInbound = JSONObject().apply {
+            put("tag", "socks-in")
+            put("port", AppConfig.LOCAL_SOCKS_PORT)
+            put("listen", listenAddress)
+            put("protocol", "socks")
+            put("settings", JSONObject().apply {
+                put("auth", "noauth")
+                put("udp", true)
+                put("userLevel", 8)
             })
-            add("sniffing", makeSniffing())
+            put("sniffing", makeSniffing())
         }
 
-        val httpInbound = JsonObject().apply {
-            addProperty("tag", "http-in")
-            addProperty("port", AppConfig.LOCAL_HTTP_PORT)
-            addProperty("listen", listenAddress)
-            addProperty("protocol", "http")
-            add("settings", JsonObject().apply {
-                addProperty("userLevel", 8)
+        val httpInbound = JSONObject().apply {
+            put("tag", "http-in")
+            put("port", AppConfig.LOCAL_HTTP_PORT)
+            put("listen", listenAddress)
+            put("protocol", "http")
+            put("settings", JSONObject().apply {
+                put("userLevel", 8)
             })
-            add("sniffing", makeSniffing())
+            put("sniffing", makeSniffing())
         }
 
-        return JsonArray().apply {
-            add(tunInbound)
-            add(socksInbound)
-            add(httpInbound)
+        return JSONArray().apply {
+            put(tunInbound)
+            put(socksInbound)
+            put(httpInbound)
         }
     }
 
-    private fun buildFragmentOutbound(settings: UserSettings): JsonObject {
-        return JsonObject().apply {
-            addProperty("tag", "fragment")
-            addProperty("protocol", "freedom")
-            add("settings", JsonObject().apply {
-                add("fragment", JsonObject().apply {
-                    addProperty("packets", settings.fragmentPackets.ifBlank { "tlshello" })
-                    addProperty("length", settings.fragmentLength.ifBlank { "10-20" })
-                    addProperty("interval", settings.fragmentInterval.ifBlank { "10-20" })
+    private fun buildFragmentOutbound(settings: UserSettings): JSONObject {
+        return JSONObject().apply {
+            put("tag", "fragment")
+            put("protocol", "freedom")
+            put("settings", JSONObject().apply {
+                put("fragment", JSONObject().apply {
+                    put("packets", settings.fragmentPackets.ifBlank { "tlshello" })
+                    put("length", settings.fragmentLength.ifBlank { "10-20" })
+                    put("interval", settings.fragmentInterval.ifBlank { "10-20" })
                 })
             })
             // Note: Do NOT set "mark" (SO_MARK requires CAP_NET_ADMIN/root on Android and fails with EPERM).
-            add("streamSettings", JsonObject().apply {
-                add("sockopt", JsonObject().apply {
-                    addProperty("tcpNoDelay", true)
+            put("streamSettings", JSONObject().apply {
+                put("sockopt", JSONObject().apply {
+                    put("tcpNoDelay", true)
                 })
             })
         }
@@ -309,77 +441,77 @@ object XrayConfigGenerator {
         settings: UserSettings,
         hasGeoIp: Boolean,
         hasGeoSite: Boolean
-    ): JsonObject {
-        val rules = JsonArray()
+    ): JSONObject {
+        val rules = JSONArray()
 
         // 1. Intercept all TUN port-53 DNS queries into Xray's built-in DNS engine (supports FakeDNS & Iran DNS)
-        rules.add(JsonObject().apply {
-            addProperty("type", "field")
-            add("inboundTag", JsonArray().apply { add("tun") })
-            addProperty("port", 53)
-            addProperty("outboundTag", "dns-out")
+        rules.put(JSONObject().apply {
+            put("type", "field")
+            put("inboundTag", JSONArray().apply { put("tun") })
+            put("port", 53)
+            put("outboundTag", "dns-out")
         })
 
         // 2. Route Xray's own Iran DNS queries direct, and remote DNS queries through proxy (blocks ISP DNS hijack)
         if (settings.iranDirectEnabled) {
-            rules.add(JsonObject().apply {
-                addProperty("type", "field")
-                add("inboundTag", JsonArray().apply { add("dns-module") })
-                add("ip", JsonArray().apply { add(IRAN_DIRECT_DNS) })
-                addProperty("outboundTag", "direct")
+            rules.put(JSONObject().apply {
+                put("type", "field")
+                put("inboundTag", JSONArray().apply { put("dns-module") })
+                put("ip", JSONArray().apply { put(IRAN_DIRECT_DNS) })
+                put("outboundTag", "direct")
             })
         }
-        rules.add(JsonObject().apply {
-            addProperty("type", "field")
-            add("inboundTag", JsonArray().apply { add("dns-module") })
-            addProperty("outboundTag", "proxy")
+        rules.put(JSONObject().apply {
+            put("type", "field")
+            put("inboundTag", JSONArray().apply { put("dns-module") })
+            put("outboundTag", "proxy")
         })
 
         // 3. Bypass LAN / Private IPs
         if (settings.bypassLanEnabled) {
-            rules.add(JsonObject().apply {
-                addProperty("type", "field")
-                add("ip", JsonArray().apply {
+            rules.put(JSONObject().apply {
+                put("type", "field")
+                put("ip", JSONArray().apply {
                     if (hasGeoIp) {
-                        add("geoip:private")
+                        put("geoip:private")
                     } else {
-                        privateIpCidrs.forEach { add(it) }
+                        privateIpCidrs.forEach { put(it) }
                     }
                 })
-                addProperty("outboundTag", "direct")
+                put("outboundTag", "direct")
             })
         }
 
         // 4. Direct Domestic Traffic (Iran)
         if (settings.iranDirectEnabled) {
-            rules.add(JsonObject().apply {
-                addProperty("type", "field")
-                add("domain", JsonArray().apply {
-                    if (hasGeoSite) add("geosite:ir")
-                    builtinIranDomains.forEach { add(it) }
+            rules.put(JSONObject().apply {
+                put("type", "field")
+                put("domain", JSONArray().apply {
+                    if (hasGeoSite) put("geosite:ir")
+                    builtinIranDomains.forEach { put(it) }
                 })
-                addProperty("outboundTag", "direct")
+                put("outboundTag", "direct")
             })
 
             if (hasGeoIp) {
-                rules.add(JsonObject().apply {
-                    addProperty("type", "field")
-                    add("ip", JsonArray().apply { add("geoip:ir") })
-                    addProperty("outboundTag", "direct")
+                rules.put(JSONObject().apply {
+                    put("type", "field")
+                    put("ip", JSONArray().apply { put("geoip:ir") })
+                    put("outboundTag", "direct")
                 })
             }
         }
 
         // 5. Catch-all TCP & UDP traffic -> proxy (valid Xray schema; never uses invalid port 0)
-        rules.add(JsonObject().apply {
-            addProperty("type", "field")
-            addProperty("network", "tcp,udp")
-            addProperty("outboundTag", "proxy")
+        rules.put(JSONObject().apply {
+            put("type", "field")
+            put("network", "tcp,udp")
+            put("outboundTag", "proxy")
         })
 
-        return JsonObject().apply {
-            addProperty("domainStrategy", "IPIfNonMatch")
-            add("rules", rules)
+        return JSONObject().apply {
+            put("domainStrategy", "IPIfNonMatch")
+            put("rules", rules)
         }
     }
 
@@ -387,12 +519,13 @@ object XrayConfigGenerator {
         node: ServerNodeEntity,
         settings: UserSettings,
         useFragment: Boolean
-    ): JsonObject? {
+    ): JSONObject? {
+        if (node.address.isBlank() || node.port !in 1..65535) return null
         return when (node.protocol) {
             ProtocolType.VLESS -> buildVlessOutbound(node, settings, useFragment)
             ProtocolType.VMESS -> buildVmessOutbound(node, settings, useFragment)
-            ProtocolType.TROJAN -> buildTrojanOutbound(node, settings, useFragment)
-            ProtocolType.SHADOWSOCKS -> buildShadowsocksOutbound(node, settings)
+            ProtocolType.TROJAN -> buildTrojanOutbound(node, useFragment)
+            ProtocolType.SHADOWSOCKS -> buildShadowsocksOutbound(node)
             ProtocolType.UNKNOWN -> null
         }
     }
@@ -401,73 +534,86 @@ object XrayConfigGenerator {
         node: ServerNodeEntity,
         settings: UserSettings,
         useFragment: Boolean
-    ): JsonObject? {
+    ): JSONObject? {
         val uri = ConfigLinkParser.parseProxyUri(node.rawUri) ?: return null
         val uuid = uri.userInfo.trim()
         if (uuid.isBlank()) return null
 
-        val encryption = uri.getQueryParameter("encryption")?.ifBlank { "none" } ?: "none"
-        val flow = uri.getQueryParameter("flow").orEmpty().trim()
+        val rawEncryption = uri.getQueryParameter("encryption").orEmpty().trim()
+        val encryption = normalizeVlessEncryption(rawEncryption)
 
-        val user = JsonObject().apply {
-            addProperty("id", uuid)
-            addProperty("encryption", encryption)
-            if (flow.isNotBlank()) addProperty("flow", flow)
-            addProperty("level", 8)
+        val streamSettings = buildStreamSettingsFromUri(
+            uri = uri,
+            fallbackHost = node.address,
+            useFragment = useFragment,
+            defaultSecurity = "none"
+        ) ?: return null
+
+        val network = streamSettings.optString("network", "tcp")
+        val security = streamSettings.optString("security", "none")
+
+        // Emit flow ONLY when valid (xtls-rprx-vision[-udp443]) AND transport is tcp/raw AND security is tls/reality
+        val rawFlow = uri.getQueryParameter("flow").orEmpty().trim()
+        val effectiveFlow = if (
+            rawFlow in VALID_VLESS_FLOWS &&
+            network == "tcp" &&
+            (security == "tls" || security == "reality")
+        ) {
+            rawFlow
+        } else {
+            ""
         }
 
-        val vnext = JsonArray().apply {
-            add(JsonObject().apply {
-                addProperty("address", node.address)
-                addProperty("port", node.port)
-                add("users", JsonArray().apply { add(user) })
-            })
-        }
-
-        val streamSettings = buildStreamSettingsFromUri(uri, node.address, useFragment, defaultSecurity = "none")
-        val security = streamSettings.get("security")?.asString.orEmpty()
-
-        return JsonObject().apply {
-            addProperty("tag", "proxy")
-            addProperty("protocol", "vless")
-            add("settings", JsonObject().apply { add("vnext", vnext) })
-            add("streamSettings", streamSettings)
-            // XTLS Vision / Reality do not combine with Mux
-            if (settings.muxEnabled && flow.isBlank() && security != "reality") {
-                add("mux", buildMuxObject())
+        val outboundSettings = JSONObject().apply {
+            put("address", node.address.trim())
+            put("port", node.port)
+            put("id", uuid)
+            put("encryption", encryption)
+            if (effectiveFlow.isNotEmpty()) {
+                put("flow", effectiveFlow)
             }
+            put("level", 8)
+            // Xray v26.12+: Multiplex lives in settings.multiplex (never combine with Vision, Reality, or XHTTP)
+            if (settings.muxEnabled && effectiveFlow.isEmpty() && security != "reality" && network != "xhttp") {
+                put("multiplex", buildMultiplexObject())
+            }
+        }
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "vless")
+            put("settings", outboundSettings)
+            put("streamSettings", streamSettings)
         }
     }
 
     private fun buildTrojanOutbound(
         node: ServerNodeEntity,
-        settings: UserSettings,
         useFragment: Boolean
-    ): JsonObject? {
+    ): JSONObject? {
         val uri = ConfigLinkParser.parseProxyUri(node.rawUri) ?: return null
-        val password = uri.userInfo.trim()
-        if (password.isBlank()) return null
+        val password = uri.userInfo
+        if (password.isEmpty()) return null
 
-        val servers = JsonArray().apply {
-            add(JsonObject().apply {
-                addProperty("address", node.address)
-                addProperty("port", node.port)
-                addProperty("password", password)
-                addProperty("level", 8)
-            })
+        val streamSettings = buildStreamSettingsFromUri(
+            uri = uri,
+            fallbackHost = node.address,
+            useFragment = useFragment,
+            defaultSecurity = "tls"
+        ) ?: return null
+
+        val outboundSettings = JSONObject().apply {
+            put("address", node.address.trim())
+            put("port", node.port)
+            put("password", password)
+            put("level", 8)
         }
 
-        val streamSettings = buildStreamSettingsFromUri(uri, node.address, useFragment, defaultSecurity = "tls")
-        val security = streamSettings.get("security")?.asString.orEmpty()
-
-        return JsonObject().apply {
-            addProperty("tag", "proxy")
-            addProperty("protocol", "trojan")
-            add("settings", JsonObject().apply { add("servers", servers) })
-            add("streamSettings", streamSettings)
-            if (settings.muxEnabled && security != "reality") {
-                add("mux", buildMuxObject())
-            }
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "trojan")
+            put("settings", outboundSettings)
+            put("streamSettings", streamSettings)
         }
     }
 
@@ -475,42 +621,25 @@ object XrayConfigGenerator {
         node: ServerNodeEntity,
         settings: UserSettings,
         useFragment: Boolean
-    ): JsonObject? {
+    ): JSONObject? {
         val encoded = node.rawUri.substringAfter("vmess://").substringBefore("#").trim()
         val jsonText = ConfigLinkParser.safeBase64Decode(encoded) ?: return null
-        val parsedEl = JsonParser.parseString(ConfigLinkParser.stripBom(jsonText))
-        if (!parsedEl.isJsonObject) return null
-        val obj = parsedEl.asJsonObject
+        val obj = runCatching { JSONObject(ConfigLinkParser.stripBom(jsonText)) }.getOrNull() ?: return null
 
-        val uuid = obj.optString("id").trim()
+        val uuid = obj.optSafeString("id").trim()
         if (uuid.isBlank()) return null
-        val alterId = obj.optInt("aid") ?: 0
-        val security = obj.optString("scy").ifBlank { "auto" }
-        val net = obj.optString("net").lowercase().ifBlank { "tcp" }
-        val type = obj.optString("type").lowercase()
-        val hostHeader = obj.optString("host").trim()
-        val path = obj.optString("path").trim()
-        val tls = obj.optString("tls").lowercase().trim()
-        val sni = obj.optString("sni").ifBlank { hostHeader }.ifBlank { node.address }
-        val fp = obj.optString("fp").ifBlank { "chrome" }
-        val alpn = obj.optString("alpn").trim()
-        val allowInsecureRaw = obj.optString("allowInsecure").ifBlank { obj.optString("skip-cert-verify") }
-        val allowInsecure = allowInsecureRaw == "1" || allowInsecureRaw.equals("true", ignoreCase = true)
 
-        val user = JsonObject().apply {
-            addProperty("id", uuid)
-            addProperty("alterId", alterId)
-            addProperty("security", security)
-            addProperty("level", 8)
-        }
+        val rawScy = obj.optSafeString("scy").lowercase().trim()
+        val vmessSecurity = if (rawScy in VALID_VMESS_SECURITIES) rawScy else "auto"
 
-        val vnext = JsonArray().apply {
-            add(JsonObject().apply {
-                addProperty("address", node.address)
-                addProperty("port", node.port)
-                add("users", JsonArray().apply { add(user) })
-            })
-        }
+        val net = obj.optSafeString("net").lowercase().ifBlank { "tcp" }
+        val type = obj.optSafeString("type").lowercase().trim()
+        val hostHeader = obj.optSafeString("host").trim()
+        val path = obj.optSafeString("path").trim()
+        val tls = obj.optSafeString("tls").lowercase().trim()
+        val sni = obj.optSafeString("sni").ifBlank { hostHeader }.ifBlank { node.address }
+        val fp = obj.optSafeString("fp").trim()
+        val alpn = obj.optSafeString("alpn").trim()
 
         val streamSettings = buildStreamSettings(
             network = net,
@@ -524,61 +653,96 @@ object XrayConfigGenerator {
             grpcMultiMode = type == "multi",
             fingerprint = fp,
             alpn = alpn,
-            allowInsecure = allowInsecure,
+            pinnedPeerCertSha256 = "",
+            verifyPeerCertByName = "",
             realityPbk = "",
             realitySid = "",
             realitySpx = "",
+            realityPqv = "",
             xhttpMode = "auto",
+            xhttpExtraJson = "",
             useFragment = useFragment
-        )
+        ) ?: return null
 
-        return JsonObject().apply {
-            addProperty("tag", "proxy")
-            addProperty("protocol", "vmess")
-            add("settings", JsonObject().apply { add("vnext", vnext) })
-            add("streamSettings", streamSettings)
-            if (settings.muxEnabled) {
-                add("mux", buildMuxObject())
+        val normalizedNet = streamSettings.optString("network", "tcp")
+
+        val outboundSettings = JSONObject().apply {
+            put("address", node.address.trim())
+            put("port", node.port)
+            put("id", uuid)
+            put("security", vmessSecurity)
+            put("level", 8)
+            if (settings.muxEnabled && normalizedNet != "xhttp") {
+                put("multiplex", buildMultiplexObject())
             }
+        }
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "vmess")
+            put("settings", outboundSettings)
+            put("streamSettings", streamSettings)
         }
     }
 
-    private fun buildShadowsocksOutbound(
-        node: ServerNodeEntity,
-        settings: UserSettings
-    ): JsonObject? {
-        val withoutScheme = node.rawUri.substringAfter("ss://").substringBefore("#").substringBefore("?").trim()
-        val decodedAuth = if (withoutScheme.contains("@")) {
-            val rawUserInfo = ConfigLinkParser.decodePercent(withoutScheme.substringBeforeLast("@"), plusAsSpace = false)
-            if (rawUserInfo.contains(":")) rawUserInfo else ConfigLinkParser.safeBase64Decode(rawUserInfo)
+    private fun buildShadowsocksOutbound(node: ServerNodeEntity): JSONObject? {
+        val creds = parseShadowsocksCredentials(node.rawUri) ?: return null
+        val (method, password) = creds
+        if (method.isBlank() || password.isEmpty()) return null
+
+        val normalizedMethod = normalizeShadowsocksMethod(method) ?: return null
+
+        val outboundSettings = JSONObject().apply {
+            put("address", node.address.trim())
+            put("port", node.port)
+            put("method", normalizedMethod)
+            put("password", password)
+            put("level", 8)
+        }
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "shadowsocks")
+            put("settings", outboundSettings)
+        }
+    }
+
+    /**
+     * Parses Shadowsocks method & password from BOTH:
+     * - SIP002: `ss://base64(method:password)@host:port#remark` or `ss://method:urlEncoded(password)@host:port#remark`
+     * - Legacy full-Base64: `ss://base64(method:password@host:port)#remark`
+     */
+    internal fun parseShadowsocksCredentials(rawUri: String): Pair<String, String>? {
+        val afterScheme = rawUri.substringAfter("ss://", missingDelimiterValue = "")
+        if (afterScheme.isBlank()) return null
+
+        val beforeHash = afterScheme.substringBefore("#")
+        val mainPart = beforeHash.substringBefore("?").trim().removeSuffix("/")
+
+        val decodedAuth = if (mainPart.contains("@")) {
+            val rawUserInfo = mainPart.substringBeforeLast("@")
+            val percentDecoded = ConfigLinkParser.decodePercent(rawUserInfo, plusAsSpace = false)
+            if (percentDecoded.contains(":")) {
+                // Plaintext SIP002: method:password (percent-decoded)
+                percentDecoded
+            } else {
+                // Base64-encoded userinfo in SIP002 (try raw first, then percent-decoded in case %3D padding was encoded)
+                ConfigLinkParser.safeBase64Decode(rawUserInfo)
+                    ?: ConfigLinkParser.safeBase64Decode(percentDecoded)
+            }
         } else {
-            ConfigLinkParser.safeBase64Decode(withoutScheme)?.substringBeforeLast("@")
+            // Legacy full-Base64: base64(method:password@host:port)
+            val decoded = ConfigLinkParser.safeBase64Decode(mainPart) ?: return null
+            if (!decoded.contains("@")) return null
+            decoded.substringBeforeLast("@")
         } ?: return null
 
         val colonIdx = decodedAuth.indexOf(':')
         if (colonIdx <= 0) return null
         val method = decodedAuth.substring(0, colonIdx).trim()
         val password = decodedAuth.substring(colonIdx + 1)
-        if (method.isBlank()) return null
-
-        val servers = JsonArray().apply {
-            add(JsonObject().apply {
-                addProperty("address", node.address)
-                addProperty("port", node.port)
-                addProperty("method", method)
-                addProperty("password", password)
-                addProperty("level", 8)
-            })
-        }
-
-        return JsonObject().apply {
-            addProperty("tag", "proxy")
-            addProperty("protocol", "shadowsocks")
-            add("settings", JsonObject().apply { add("servers", servers) })
-            if (settings.muxEnabled) {
-                add("mux", buildMuxObject())
-            }
-        }
+        if (method.isBlank() || password.isEmpty()) return null
+        return Pair(method, password)
     }
 
     private fun buildStreamSettingsFromUri(
@@ -586,7 +750,7 @@ object XrayConfigGenerator {
         fallbackHost: String,
         useFragment: Boolean,
         defaultSecurity: String = "none"
-    ): JsonObject {
+    ): JSONObject? {
         val network = uri.getQueryParameter("type")?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
         val security = uri.getQueryParameter("security")?.lowercase()?.ifBlank { defaultSecurity } ?: defaultSecurity
         val sni = uri.getQueryParameter("sni")?.takeIf { it.isNotBlank() }
@@ -599,15 +763,15 @@ object XrayConfigGenerator {
         val serviceName = uri.getQueryParameter("serviceName")?.takeIf { it.isNotBlank() } ?: path
         val authority = uri.getQueryParameter("authority").orEmpty().trim()
         val mode = uri.getQueryParameter("mode")?.lowercase()?.ifBlank { "auto" } ?: "auto"
-        val fp = uri.getQueryParameter("fp")?.ifBlank { "chrome" } ?: "chrome"
+        val fp = uri.getQueryParameter("fp").orEmpty().trim()
         val alpn = uri.getQueryParameter("alpn").orEmpty().trim()
-        val allowInsecureParam = uri.getQueryParameter("allowInsecure")
-            ?: uri.getQueryParameter("insecure")
-            ?: ""
-        val allowInsecure = allowInsecureParam == "1" || allowInsecureParam.equals("true", ignoreCase = true)
+        val pcs = uri.getQueryParameter("pcs").orEmpty().trim()
+        val vcn = uri.getQueryParameter("vcn").orEmpty().trim()
         val pbk = uri.getQueryParameter("pbk").orEmpty().trim()
         val sid = uri.getQueryParameter("sid").orEmpty().trim()
         val spx = uri.getQueryParameter("spx").orEmpty().trim()
+        val pqv = uri.getQueryParameter("pqv").orEmpty().trim()
+        val extra = uri.getQueryParameter("extra").orEmpty().trim()
 
         return buildStreamSettings(
             network = network,
@@ -621,11 +785,14 @@ object XrayConfigGenerator {
             grpcMultiMode = mode == "multi",
             fingerprint = fp,
             alpn = alpn,
-            allowInsecure = allowInsecure,
+            pinnedPeerCertSha256 = pcs,
+            verifyPeerCertByName = vcn,
             realityPbk = pbk,
             realitySid = sid,
             realitySpx = spx,
+            realityPqv = pqv,
             xhttpMode = mode,
+            xhttpExtraJson = extra,
             useFragment = useFragment
         )
     }
@@ -642,88 +809,135 @@ object XrayConfigGenerator {
         grpcMultiMode: Boolean,
         fingerprint: String,
         alpn: String,
-        allowInsecure: Boolean,
+        pinnedPeerCertSha256: String,
+        verifyPeerCertByName: String,
         realityPbk: String,
         realitySid: String,
         realitySpx: String,
+        realityPqv: String,
         xhttpMode: String,
+        xhttpExtraJson: String,
         useFragment: Boolean
-    ): JsonObject {
-        val normalizedNet = when (network) {
-            "websocket" -> "ws"
-            "splithttp" -> "xhttp"
-            "raw" -> "tcp"
-            else -> network
+    ): JSONObject? {
+        val normalizedNet = when (network.lowercase().trim()) {
+            "", "tcp", "raw" -> "tcp"
+            "ws", "websocket" -> "ws"
+            "xhttp", "splithttp" -> "xhttp"
+            "grpc" -> "grpc"
+            "httpupgrade" -> "httpupgrade"
+            "kcp", "mkcp" -> "kcp"
+            else -> return null // Unsupported/removed transports (e.g., removed h2/quic)
         }
 
-        val stream = JsonObject().apply {
-            addProperty("network", normalizedNet)
-            addProperty("security", security)
+        val normalizedSecurity = when (security.lowercase().trim()) {
+            "", "none" -> "none"
+            "tls", "xtls" -> "tls" // Legacy XTLS was removed in Xray v26 -> migrate to TLS
+            "reality" -> "reality"
+            else -> "none"
         }
 
-        when (security) {
+        // Xray v26 REALITY strictly supports only RAW/TCP, XHTTP, and gRPC
+        if (normalizedSecurity == "reality" && normalizedNet !in setOf("tcp", "xhttp", "grpc")) {
+            return null
+        }
+
+        val safeFingerprint = normalizeFingerprint(fingerprint, forReality = normalizedSecurity == "reality")
+
+        val stream = JSONObject().apply {
+            put("network", normalizedNet)
+            put("security", normalizedSecurity)
+        }
+
+        when (normalizedSecurity) {
             "tls" -> {
-                stream.add("tlsSettings", JsonObject().apply {
-                    addProperty("serverName", sni)
-                    addProperty("allowInsecure", allowInsecure)
-                    addProperty("fingerprint", fingerprint)
+                stream.put("tlsSettings", JSONObject().apply {
+                    if (sni.isNotBlank()) put("serverName", sni.trim())
+                    // NEVER emit "allowInsecure": true — removed in Xray v26.12!
+                    put("fingerprint", safeFingerprint)
                     if (alpn.isNotBlank()) {
-                        add("alpn", JsonArray().apply {
-                            alpn.split(",").map { it.trim() }.filter { it.isNotBlank() }.forEach { add(it) }
-                        })
+                        val alpnList = alpn.split(",").map { it.trim() }.filter { it.isNotBlank() }
+                        if (alpnList.isNotEmpty()) {
+                            put("alpn", JSONArray().apply { alpnList.forEach { put(it) } })
+                        }
+                    }
+                    if (pinnedPeerCertSha256.isNotBlank()) {
+                        put("pinnedPeerCertSha256", pinnedPeerCertSha256)
+                    }
+                    if (verifyPeerCertByName.isNotBlank()) {
+                        put("verifyPeerCertByName", verifyPeerCertByName)
                     }
                 })
             }
             "reality" -> {
-                stream.add("realitySettings", JsonObject().apply {
-                    addProperty("serverName", sni)
-                    addProperty("fingerprint", fingerprint)
-                    addProperty("publicKey", realityPbk)
-                    addProperty("shortId", realitySid)
-                    if (realitySpx.isNotBlank()) addProperty("spiderX", realitySpx)
+                val normalizedPbk = normalizeRawUrlBase64(realityPbk)
+                if (!isValidBase64ByteLength(normalizedPbk, expectedBytes = 32)) {
+                    return null
+                }
+                val normalizedSid = normalizeRealityShortId(realitySid)
+                val normalizedSpx = normalizeRealitySpiderX(realitySpx)
+                val normalizedPqv = normalizeRawUrlBase64(realityPqv)
+
+                stream.put("realitySettings", JSONObject().apply {
+                    if (sni.isNotBlank()) put("serverName", sni.trim())
+                    put("fingerprint", safeFingerprint)
+                    put("publicKey", normalizedPbk)
+                    put("shortId", normalizedSid)
+                    if (normalizedSpx.isNotEmpty()) {
+                        put("spiderX", normalizedSpx)
+                    }
+                    if (normalizedPqv.isNotEmpty() && isValidBase64ByteLength(normalizedPqv, expectedBytes = 1952)) {
+                        put("mldsa65Verify", normalizedPqv)
+                    }
                 })
             }
         }
 
         when (normalizedNet) {
             "ws" -> {
-                stream.add("wsSettings", JsonObject().apply {
-                    addProperty("path", path.ifBlank { "/" })
+                stream.put("wsSettings", JSONObject().apply {
+                    put("path", path.ifBlank { "/" })
                     if (hostHeader.isNotBlank()) {
-                        addProperty("host", hostHeader)
+                        put("host", hostHeader)
                     }
                 })
             }
             "grpc" -> {
-                stream.add("grpcSettings", JsonObject().apply {
-                    addProperty("serviceName", serviceName)
-                    if (grpcAuthority.isNotBlank()) addProperty("authority", grpcAuthority)
-                    addProperty("multiMode", grpcMultiMode)
+                stream.put("grpcSettings", JSONObject().apply {
+                    put("serviceName", serviceName)
+                    if (grpcAuthority.isNotBlank()) put("authority", grpcAuthority)
+                    put("multiMode", grpcMultiMode)
                 })
             }
             "httpupgrade" -> {
-                stream.add("httpupgradeSettings", JsonObject().apply {
-                    addProperty("path", path.ifBlank { "/" })
-                    if (hostHeader.isNotBlank()) addProperty("host", hostHeader)
+                stream.put("httpupgradeSettings", JSONObject().apply {
+                    put("path", path.ifBlank { "/" })
+                    if (hostHeader.isNotBlank()) put("host", hostHeader)
                 })
             }
             "xhttp" -> {
-                stream.add("xhttpSettings", JsonObject().apply {
-                    addProperty("path", path.ifBlank { "/" })
-                    addProperty("mode", xhttpMode)
-                    if (hostHeader.isNotBlank()) addProperty("host", hostHeader)
+                val safeMode = xhttpMode.lowercase().trim().takeIf { it in VALID_XHTTP_MODES } ?: "auto"
+                stream.put("xhttpSettings", JSONObject().apply {
+                    put("path", path.ifBlank { "/" })
+                    put("mode", safeMode)
+                    if (hostHeader.isNotBlank()) put("host", hostHeader)
+                    if (xhttpExtraJson.isNotBlank()) {
+                        runCatching { JSONObject(xhttpExtraJson) }.getOrNull()?.let { extraObj ->
+                            put("extra", extraObj)
+                        }
+                    }
                 })
             }
             "tcp" -> {
+                // NEVER emit tcpSettings when headerType is blank or "none"
                 if (headerType.equals("http", ignoreCase = true)) {
-                    stream.add("tcpSettings", JsonObject().apply {
-                        add("header", JsonObject().apply {
-                            addProperty("type", "http")
-                            add("request", JsonObject().apply {
-                                add("path", JsonArray().apply { add(path.ifBlank { "/" }) })
+                    stream.put("tcpSettings", JSONObject().apply {
+                        put("header", JSONObject().apply {
+                            put("type", "http")
+                            put("request", JSONObject().apply {
+                                put("path", JSONArray().apply { put(path.ifBlank { "/" }) })
                                 if (hostHeader.isNotBlank()) {
-                                    add("headers", JsonObject().apply {
-                                        add("Host", JsonArray().apply { add(hostHeader) })
+                                    put("headers", JSONObject().apply {
+                                        put("Host", JSONArray().apply { put(hostHeader) })
                                     })
                                 }
                             })
@@ -733,22 +947,106 @@ object XrayConfigGenerator {
             }
         }
 
-        if (useFragment && (security == "tls" || security == "reality")) {
-            stream.add("sockopt", JsonObject().apply {
-                addProperty("dialerProxy", "fragment")
-                addProperty("tcpKeepAliveIdle", 100)
-                addProperty("tcpNoDelay", true)
+        if (useFragment && (normalizedSecurity == "tls" || normalizedSecurity == "reality")) {
+            stream.put("sockopt", JSONObject().apply {
+                put("dialerProxy", "fragment")
+                put("tcpKeepAliveIdle", 100)
+                put("tcpNoDelay", true)
             })
         }
 
         return stream
     }
 
-    private fun buildMuxObject(): JsonObject {
-        return JsonObject().apply {
-            addProperty("enabled", true)
-            addProperty("concurrency", 8)
-            addProperty("xudpConcurrency", 8)
+    private fun buildMultiplexObject(): JSONObject {
+        return JSONObject().apply {
+            put("maxInnerConns", 8)
+            put("xudpMaxInnerConns", 8)
+            put("xudpProxyUDP443", "reject")
         }
+    }
+
+    private fun normalizeVlessEncryption(raw: String): String {
+        if (raw.isBlank() || raw.equals("none", ignoreCase = true)) return "none"
+        // Support Xray v26 VLESS Encryption (mlkem768x25519plus.*)
+        return if (raw.startsWith("mlkem768x25519plus.")) raw else "none"
+    }
+
+    private fun normalizeShadowsocksMethod(rawMethod: String): String? {
+        val lower = rawMethod.trim().lowercase()
+        return if (lower in VALID_SHADOWSOCKS_CIPHERS) lower else null
+    }
+
+    private fun normalizeFingerprint(rawFp: String, forReality: Boolean): String {
+        val lower = rawFp.trim().lowercase()
+        if (lower in VALID_UTLS_FINGERPRINTS) return lower
+        // Never allow empty / "unsafe" / "golang" / "hellogolang" / unknown values
+        return if (forReality) "chrome" else "chrome"
+    }
+
+    internal fun normalizeRawUrlBase64(input: String): String {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return ""
+        return buildString(trimmed.length) {
+            for (ch in trimmed) {
+                when (ch) {
+                    '+' -> append('-')
+                    '/' -> append('_')
+                    '=', ' ', '\r', '\n', '\t' -> Unit
+                    else -> append(ch)
+                }
+            }
+        }
+    }
+
+    private fun isValidBase64ByteLength(rawUrlB64: String, expectedBytes: Int): Boolean {
+        if (rawUrlB64.isEmpty()) return false
+        val bytes = ConfigLinkParser.safeBase64DecodeBytes(rawUrlB64) ?: return false
+        return bytes.size == expectedBytes
+    }
+
+    internal fun normalizeRealityShortId(rawSid: String): String {
+        val cleaned = rawSid.trim().lowercase()
+        if (cleaned.isEmpty()) return ""
+        if (cleaned.length > 16) return ""
+        if (!cleaned.all { it in '0'..'9' || it in 'a'..'f' }) return ""
+        // Xray hex.Decode rejects odd-length hex strings; pad trailing '0' if odd and < 16
+        return if (cleaned.length % 2 == 1) {
+            if (cleaned.length < 16) "${cleaned}0" else cleaned.dropLast(1)
+        } else {
+            cleaned
+        }
+    }
+
+    internal fun normalizeRealitySpiderX(rawSpx: String): String {
+        val trimmed = rawSpx.trim()
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+    }
+
+    private fun isLoopbackOrUnspecifiedHost(host: String): Boolean {
+        val h = host.trim().lowercase().removePrefix("[").removeSuffix("]")
+        return h == "localhost" ||
+            h == "0.0.0.0" ||
+            h == "::" ||
+            h == "::1" ||
+            h.startsWith("127.")
+    }
+
+    internal fun isPrivateOrLocalAddress(host: String): Boolean {
+        val h = host.trim().lowercase().removePrefix("[").removeSuffix("]").removeSuffix(".")
+        if (isLoopbackOrUnspecifiedHost(h)) return true
+        if (h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.")) return true
+        if (h.startsWith("172.")) {
+            val second = h.substringAfter("172.").substringBefore('.').toIntOrNull()
+            if (second != null && second in 16..31) return true
+        }
+        if (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:")) return true
+        return h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".internal") || h.endsWith(".localhost")
+    }
+
+    private fun JSONObject.optSafeString(key: String): String {
+        if (!has(key) || isNull(key)) return ""
+        return runCatching { opt(key)?.toString().orEmpty() }.getOrDefault("")
     }
 }

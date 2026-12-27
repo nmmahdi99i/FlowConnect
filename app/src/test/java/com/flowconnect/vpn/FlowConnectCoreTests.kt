@@ -21,7 +21,6 @@ import com.flowconnect.vpn.vpn.ConnectOutcome
 import com.flowconnect.vpn.vpn.RealDelayTester
 import com.flowconnect.vpn.vpn.VpnStateMachine
 import com.flowconnect.vpn.vpn.XrayConfigGenerator
-import com.google.gson.JsonParser
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,12 +28,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Base64
@@ -316,15 +317,17 @@ class FlowConnectCoreTests {
     }
 
     // =========================================================================
-    // 3. XRAY CONFIG GENERATOR SCHEMA VALIDITY TESTS
+    // 3. XRAY v26.12+ CONFIG GENERATOR SCHEMA & REAL XRAY BINARY VALIDATION
     // =========================================================================
+
+    private val validRealityPbk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" // 32 zero bytes in RawURLEncoding Base64
 
     @Test
     fun testXrayConfigGeneratorFullTunnelSchemaAndRoutingValidity() {
         val realityUri =
             "vless://11111111-2222-3333-4444-555555555555@example.com:443" +
                 "?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com" +
-                "&fp=chrome&pbk=PUBKEY123&sid=abcd&spx=%2F&type=tcp#R1"
+                "&fp=chrome&pbk=$validRealityPbk&sid=abcd&spx=%2F&type=tcp#R1"
         val node = ConfigLinkParser.parseSingleUri(1L, realityUri, 0)!!
         val settings = UserSettings(
             iranDirectEnabled = true,
@@ -341,31 +344,33 @@ class FlowConnectCoreTests {
             hasGeoSite = false,
             forDelayTestOnly = false
         )
-        val root = JsonParser.parseString(fullJson).asJsonObject
+        val root = JSONObject(fullJson)
 
         // 1. Native tun inbound with port=0, name=xray0, MTU=1500
-        val inbounds = root.getAsJsonArray("inbounds").map { it.asJsonObject }
-        val tunInbound = inbounds.firstOrNull { it.get("protocol").asString == "tun" }
+        val inbounds = root.getJSONArray("inbounds")
+        val tunInbound = (0 until inbounds.length()).map { inbounds.getJSONObject(it) }
+            .firstOrNull { it.getString("protocol") == "tun" }
         assertNotNull("Missing native Xray tun inbound!", tunInbound)
-        assertEquals(0, tunInbound!!.get("port").asInt)
-        assertEquals(1500, tunInbound.getAsJsonObject("settings").get("MTU").asInt)
-        assertEquals("xray0", tunInbound.getAsJsonObject("settings").get("name").asString)
+        assertEquals(0, tunInbound!!.getInt("port"))
+        assertEquals(1500, tunInbound.getJSONObject("settings").getInt("MTU"))
+        assertEquals("xray0", tunInbound.getJSONObject("settings").getString("name"))
 
         // 2. DNS-out outbound + TUN port 53 interception rule
-        val outbounds = root.getAsJsonArray("outbounds").map { it.asJsonObject }
-        assertTrue(outbounds.any { it.get("tag").asString == "dns-out" && it.get("protocol").asString == "dns" })
+        val outboundsArr = root.getJSONArray("outbounds")
+        val outbounds = (0 until outboundsArr.length()).map { outboundsArr.getJSONObject(it) }
+        assertTrue(outbounds.any { it.getString("tag") == "dns-out" && it.getString("protocol") == "dns" })
 
-        val rules = root.getAsJsonObject("routing").getAsJsonArray("rules")
-        val ruleObjs = rules.map { it.asJsonObject }
-        assertTrue(ruleObjs.any { it.get("outboundTag").asString == "dns-out" && it.get("port")?.asInt == 53 })
+        val rulesArr = root.getJSONObject("routing").getJSONArray("rules")
+        val ruleObjs = (0 until rulesArr.length()).map { rulesArr.getJSONObject(it) }
+        assertTrue(ruleObjs.any { it.getString("outboundTag") == "dns-out" && it.optInt("port", -1) == 53 })
 
         // 3. Must NOT emit invalid port "0-65535" or root-only SO_MARK "mark"
         assertFalse("Must not emit invalid port 0-65535", fullJson.contains("0-65535"))
-        val fragmentOutbound = outbounds.firstOrNull { it.get("tag").asString == "fragment" }
+        val fragmentOutbound = outbounds.firstOrNull { it.getString("tag") == "fragment" }
         assertNotNull(fragmentOutbound)
         assertFalse(
             "Fragment sockopt must NOT set SO_MARK on non-root Android",
-            fragmentOutbound!!.getAsJsonObject("streamSettings").getAsJsonObject("sockopt").has("mark")
+            fragmentOutbound!!.getJSONObject("streamSettings").getJSONObject("sockopt").has("mark")
         )
 
         // 4. FakeDNS pool present & missing geo files not referenced
@@ -374,43 +379,65 @@ class FlowConnectCoreTests {
         assertFalse(fullJson.contains("geosite:ir"))
         assertFalse(fullJson.contains("geoip:private"))
 
-        // 5. VLESS Reality + flow must NOT enable mux
+        // 5. VLESS Reality + flat settings (NO legacy vnext!) + NO mux/multiplex
         val proxy = outbounds[0]
-        assertFalse("VLESS Reality/Vision must not attach mux", proxy.has("mux"))
-        val reality = proxy.getAsJsonObject("streamSettings").getAsJsonObject("realitySettings")
-        assertEquals("PUBKEY123", reality.get("publicKey").asString)
-        assertEquals("abcd", reality.get("shortId").asString)
-        assertEquals("/", reality.get("spiderX").asString)
-        assertEquals("www.microsoft.com", reality.get("serverName").asString)
+        assertFalse("Must NOT attach legacy top-level mux", proxy.has("mux"))
+        val proxySettings = proxy.getJSONObject("settings")
+        assertFalse("Xray v26.12 removed settings.vnext!", proxySettings.has("vnext"))
+        assertFalse("VLESS Reality/Vision must not attach multiplex", proxySettings.has("multiplex"))
+        assertEquals("example.com", proxySettings.getString("address"))
+        assertEquals(443, proxySettings.getInt("port"))
+        assertEquals("11111111-2222-3333-4444-555555555555", proxySettings.getString("id"))
+        assertEquals("none", proxySettings.getString("encryption"))
+        assertEquals("xtls-rprx-vision", proxySettings.getString("flow"))
+
+        val reality = proxy.getJSONObject("streamSettings").getJSONObject("realitySettings")
+        assertEquals(validRealityPbk, reality.getString("publicKey"))
+        assertEquals("abcd", reality.getString("shortId"))
+        assertEquals("/", reality.getString("spiderX"))
+        assertEquals("www.microsoft.com", reality.getString("serverName"))
     }
 
     @Test
-    fun testXrayConfigGeneratorValidForAllProtocolsAndWsHasCleanHostField() {
+    fun testXrayConfigGeneratorValidForAllProtocolsAndSanitizesEdgeCases() {
+        val pbkWithStdBase64 = "+++///AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         val uris = listOf(
-            "vless://11111111-2222-3333-4444-555555555555@ws.example.com:443?type=ws&security=tls&path=%2Fws&host=cdn.example.com#WS1",
-            "vless://11111111-2222-3333-4444-555555555555@a.example.com:443?type=grpc&security=tls&serviceName=svc#G1",
-            "vless://11111111-2222-3333-4444-555555555555@b.example.com:443?type=xhttp&security=tls&path=%2Fxh&mode=stream-up#X1",
-            "vmess://${b64("""{"v":"2","ps":"V1","add":"c.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","net":"ws","path":"/ws","host":"c.example.com","tls":"tls","sni":null}""")}",
-            "trojan://pass123@d.example.com:443?security=tls&sni=d.example.com#T1",
-            "ss://${b64UrlNoPad("aes-256-gcm:secret")}@e.example.com:8388#S1"
+            "vless://11111111-2222-3333-4444-555555555555@10.0.0.2:8080?type=tcp&security=none&flow=xtls-rprx-vision&headerType=none#VLESS-TCP-NONE",
+            "vless://11111111-2222-3333-4444-555555555555@tls.example.com:443?type=tcp&security=tls&sni=tls.example.com&allowInsecure=1&fp=chrome#VLESS-TCP-TLS",
+            "vless://11111111-2222-3333-4444-555555555555@ws.example.com:443?type=ws&security=tls&path=%2Fws&host=cdn.example.com&flow=xtls-rprx-vision&allowInsecure=true#VLESS-WS-TLS",
+            "vless://11111111-2222-3333-4444-555555555555@r1.example.com:443?type=tcp&security=reality&sni=www.microsoft.com&fp=chrome&pbk=$pbkWithStdBase64&sid=abc&spx=test&flow=xtls-rprx-vision#VLESS-REALITY-TCP",
+            "vless://11111111-2222-3333-4444-555555555555@xh.example.com:443?type=xhttp&security=reality&sni=www.microsoft.com&fp=firefox&pbk=$validRealityPbk&sid=abcd1234&path=%2Fxh&mode=packet-up&flow=xtls-rprx-vision#VLESS-REALITY-XHTTP",
+            "vless://11111111-2222-3333-4444-555555555555@g.example.com:443?type=grpc&security=tls&serviceName=svc#VLESS-GRPC",
+            "vmess://${b64("""{"v":"2","ps":"V1","add":"c.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","net":"ws","path":"/ws","host":"c.example.com","tls":"tls","sni":null,"allowInsecure":"1"}""")}",
+            "trojan://pass%2B123@d.example.com:443?security=tls&sni=d.example.com&allowInsecure=1#T1",
+            "ss://${b64UrlNoPad("aes-256-gcm:secret:pass")}@e.example.com:8388#SS-SIP002-AES",
+            "ss://${b64("chacha20-ietf-poly1305:legacyPass@f.example.com:9000")}#SS-Legacy-ChaCha",
+            "ss://chacha20-ietf-poly1305:my%40Pass%2B1@g.example.com:8388#SS-SIP002-Plain"
         )
-        val settings = UserSettings(fakeDnsEnabled = true)
+
+        val settings = UserSettings(fakeDnsEnabled = true, fragmentEnabled = false)
 
         for (uri in uris) {
-            val node = ConfigLinkParser.parseSingleUri(1L, uri, 0)!!
+            val node = ConfigLinkParser.parseSingleUri(1L, uri, 0)
+            assertNotNull("Failed to parse URI: $uri", node)
             val delayJson = XrayConfigGenerator.generateConfigJson(
-                node = node,
+                node = node!!,
                 settings = settings,
                 forDelayTestOnly = true
             )
-            val root = JsonParser.parseString(delayJson).asJsonObject
+            val root = JSONObject(delayJson)
             assertFalse("Delay test config must not contain inbounds", root.has("inbounds"))
             assertFalse("Delay test config must not contain routing", root.has("routing"))
             assertFalse("Delay test config must not contain fakedns", root.has("fakedns"))
-            assertEquals(1, root.getAsJsonArray("outbounds").size())
-            assertEquals("proxy", root.getAsJsonArray("outbounds")[0].asJsonObject.get("tag").asString)
+            assertEquals("Fragment OFF should produce exactly 1 outbound", 1, root.getJSONArray("outbounds").length())
+            val proxy = root.getJSONArray("outbounds").getJSONObject(0)
+            assertEquals("proxy", proxy.getString("tag"))
+            val proxySettings = proxy.getJSONObject("settings")
+            assertFalse("Must NEVER emit removed settings.vnext ($uri)", proxySettings.has("vnext"))
+            assertFalse("Must NEVER emit removed settings.servers ($uri)", proxySettings.has("servers"))
+            assertFalse("Must NEVER emit removed allowInsecure ($uri)", delayJson.contains("allowInsecure"))
+            assertFalse("Fragment OFF must NEVER emit dialerProxy ($uri)", delayJson.contains("dialerProxy"))
 
-            // Full config must also parse cleanly
             val fullJson = XrayConfigGenerator.generateConfigJson(
                 node = node,
                 settings = settings,
@@ -418,28 +445,163 @@ class FlowConnectCoreTests {
                 hasGeoSite = true,
                 forDelayTestOnly = false
             )
-            val fullRoot = JsonParser.parseString(fullJson).asJsonObject
+            val fullRoot = JSONObject(fullJson)
             assertTrue(fullRoot.has("inbounds"))
             assertTrue(fullRoot.has("outbounds"))
             assertTrue(fullRoot.has("routing"))
         }
 
-        // Verify WS uses clean "host" field without conflicting duplicate "headers.Host"
-        val wsNode = ConfigLinkParser.parseSingleUri(1L, uris[0], 0)!!
-        val wsObj = JsonParser.parseString(
+        // Verify VLESS-TCP security=none strips flow and omits tcpSettings when headerType=none
+        val tcpNoneNode = ConfigLinkParser.parseSingleUri(1L, uris[0], 0)!!
+        val tcpNoneProxy = JSONObject(
+            XrayConfigGenerator.generateConfigJson(tcpNoneNode, settings, forDelayTestOnly = true)
+        ).getJSONArray("outbounds").getJSONObject(0)
+        assertFalse("flow must NEVER be emitted on security=none", tcpNoneProxy.getJSONObject("settings").has("flow"))
+        assertFalse("tcpSettings must NEVER be emitted for headerType=none", tcpNoneProxy.getJSONObject("streamSettings").has("tcpSettings"))
+
+        // Verify WS uses clean "host" field without conflicting "headers" and strips flow
+        val wsNode = ConfigLinkParser.parseSingleUri(1L, uris[2], 0)!!
+        val wsProxy = JSONObject(
             XrayConfigGenerator.generateConfigJson(wsNode, settings, forDelayTestOnly = true)
-        ).asJsonObject.getAsJsonArray("outbounds")[0].asJsonObject
-            .getAsJsonObject("streamSettings").getAsJsonObject("wsSettings")
-        assertEquals("cdn.example.com", wsObj.get("host").asString)
+        ).getJSONArray("outbounds").getJSONObject(0)
+        assertFalse("flow must NEVER be emitted on WS", wsProxy.getJSONObject("settings").has("flow"))
+        val wsObj = wsProxy.getJSONObject("streamSettings").getJSONObject("wsSettings")
+        assertEquals("cdn.example.com", wsObj.getString("host"))
         assertFalse(wsObj.has("headers"))
 
+        // Verify REALITY-TCP normalizes standard Base64 pbk (+,/,=) -> RawURLEncoding, odd sid -> even hex, spx -> /test
+        val realityTcpNode = ConfigLinkParser.parseSingleUri(1L, uris[3], 0)!!
+        val realityObj = JSONObject(
+            XrayConfigGenerator.generateConfigJson(realityTcpNode, settings, forDelayTestOnly = true)
+        ).getJSONArray("outbounds").getJSONObject(0)
+            .getJSONObject("streamSettings").getJSONObject("realitySettings")
+        assertEquals("---___AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", realityObj.getString("publicKey"))
+        assertEquals("abc0", realityObj.getString("shortId"))
+        assertEquals("/test", realityObj.getString("spiderX"))
+
+        // Verify REALITY-XHTTP strips flow even when present in URI
+        val xhttpNode = ConfigLinkParser.parseSingleUri(1L, uris[4], 0)!!
+        val xhttpProxy = JSONObject(
+            XrayConfigGenerator.generateConfigJson(xhttpNode, settings, forDelayTestOnly = true)
+        ).getJSONArray("outbounds").getJSONObject(0)
+        assertFalse("flow must NEVER be emitted on xhttp", xhttpProxy.getJSONObject("settings").has("flow"))
+        assertEquals("packet-up", xhttpProxy.getJSONObject("streamSettings").getJSONObject("xhttpSettings").getString("mode"))
+
+        // Verify SS SIP002 plaintext URL-decoded password (my@Pass+1)
+        val ssPlainNode = ConfigLinkParser.parseSingleUri(1L, uris[10], 0)!!
+        val ssPlainSettings = JSONObject(
+            XrayConfigGenerator.generateConfigJson(ssPlainNode, settings, forDelayTestOnly = true)
+        ).getJSONArray("outbounds").getJSONObject(0).getJSONObject("settings")
+        assertEquals("chacha20-ietf-poly1305", ssPlainSettings.getString("method"))
+        assertEquals("my@Pass+1", ssPlainSettings.getString("password"))
+
         // Verify gRPC gun mode does NOT force multiMode = true
-        val grpcNode = ConfigLinkParser.parseSingleUri(1L, uris[1], 0)!!
-        val grpcSettings = JsonParser.parseString(
+        val grpcNode = ConfigLinkParser.parseSingleUri(1L, uris[5], 0)!!
+        val grpcSettings = JSONObject(
             XrayConfigGenerator.generateConfigJson(grpcNode, settings, forDelayTestOnly = true)
-        ).asJsonObject.getAsJsonArray("outbounds")[0].asJsonObject
-            .getAsJsonObject("streamSettings").getAsJsonObject("grpcSettings")
-        assertFalse(grpcSettings.get("multiMode").asBoolean)
+        ).getJSONArray("outbounds").getJSONObject(0)
+            .getJSONObject("streamSettings").getJSONObject("grpcSettings")
+        assertFalse(grpcSettings.getBoolean("multiMode"))
+    }
+
+    @Test
+    fun testDummyInfoNodesSkippedCleanlyInAutoSwitch() {
+        val dummyNode = ConfigLinkParser.parseSingleUri(
+            1L,
+            "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:443?type=tcp&security=none#28102-88.44GB%20Left",
+            0
+        )!!.copy(id = 10L, latencyMs = ServerNodeEntity.LATENCY_UNTESTED)
+        val realNode = ConfigLinkParser.parseSingleUri(
+            1L,
+            "vless://11111111-2222-3333-4444-555555555555@real.example.com:443?type=tcp&security=reality&sni=www.microsoft.com&fp=chrome&pbk=$validRealityPbk&sid=abcd#Real-Server",
+            1
+        )!!.copy(id = 11L, latencyMs = ServerNodeEntity.LATENCY_UNTESTED)
+
+        assertTrue(XrayConfigGenerator.isDummyInfoNode(dummyNode))
+        assertFalse(XrayConfigGenerator.isDummyInfoNode(realNode))
+        assertTrue(XrayConfigGenerator.isUsableProxyNode(realNode))
+
+        val decision = AutoSwitchEngine.evaluate(
+            nodes = listOf(dummyNode, realNode),
+            currentNodeId = -1L,
+            mode = SwitchMode.AUTO_FASTEST,
+            forceFailover = false
+        )
+        assertTrue(decision.shouldSwitch)
+        assertEquals(realNode.id, decision.targetNode?.id)
+    }
+
+    @Test
+    fun testAllGeneratedConfigsPassRealXrayBinaryValidation() {
+        val xrayBin = File("/tmp/xray")
+        if (!xrayBin.exists() || !xrayBin.canExecute()) {
+            // Skip external binary execution in environments without /tmp/xray (e.g. GitHub Actions)
+            return
+        }
+
+        val assetDir = listOf(
+            File("src/main/assets"),
+            File("app/src/main/assets"),
+            File("/tmp/xray_2612_dir")
+        ).firstOrNull { File(it, "geoip.dat").exists() && File(it, "geosite.dat").exists() }
+        val hasGeo = assetDir != null && File(assetDir, "geosite.dat").length() > 1_000_000L
+
+        val testCases = listOf(
+            "VLESS-TCP-none" to "vless://11111111-2222-3333-4444-555555555555@10.0.0.2:8080?encryption=none&type=tcp&security=none&headerType=none#VLESS-TCP-None",
+            "VLESS-TCP-tls" to "vless://11111111-2222-3333-4444-555555555555@tls.example.com:443?encryption=none&type=tcp&security=tls&sni=tls.example.com&fp=chrome&allowInsecure=1#VLESS-TCP-TLS",
+            "VLESS-WS-tls" to "vless://11111111-2222-3333-4444-555555555555@ws.example.com:443?encryption=none&type=ws&security=tls&path=%2Fws%3Fed%3D2048&host=cdn.example.com&sni=cdn.example.com&fp=chrome&allowInsecure=1#VLESS-WS-TLS",
+            "VLESS-REALITY-TCP" to "vless://11111111-2222-3333-4444-555555555555@r1.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=$validRealityPbk&sid=abcd1234&spx=%2Ftest&type=tcp#VLESS-REALITY-TCP",
+            "VLESS-REALITY-XHTTP" to "vless://11111111-2222-3333-4444-555555555555@xh.example.com:443?encryption=none&security=reality&sni=www.microsoft.com&fp=firefox&pbk=$validRealityPbk&sid=abcd&path=%2Fxhttp&mode=auto&type=xhttp#VLESS-REALITY-XHTTP",
+            "SS-TCP-SIP002-AES" to "ss://${b64UrlNoPad("aes-256-gcm:MySecretPass123")}@ss1.example.com:8388#SS-SIP002-AES",
+            "SS-TCP-Legacy-ChaCha" to "ss://${b64("chacha20-ietf-poly1305:LegacyPass456@ss2.example.com:9000")}#SS-Legacy-ChaCha",
+            "SS-TCP-SIP002-Plain" to "ss://chacha20-ietf-poly1305:pass%40word%2B1@ss3.example.com:8388#SS-SIP002-Plain",
+            "VMess-WS-TLS" to "vmess://${b64("""{"v":"2","ps":"VMess-WS","add":"vm.example.com","port":443,"id":"11111111-2222-3333-4444-555555555555","aid":0,"scy":"auto","net":"ws","type":"none","host":"vm.example.com","path":"/vm","tls":"tls","sni":"vm.example.com","fp":"chrome","allowInsecure":"1"}""")}",
+            "Trojan-TCP-TLS" to "trojan://SuperSecret%21Pass@tr.example.com:443?security=tls&sni=tr.example.com&type=tcp&fp=chrome&allowInsecure=1#Trojan-TLS"
+        )
+
+        var validatedCount = 0
+        for ((label, uri) in testCases) {
+            val node = ConfigLinkParser.parseSingleUri(1L, uri, 0)!!
+            for (fragmentEnabled in listOf(false, true)) {
+                for (forDelayTestOnly in listOf(false, true)) {
+                    val settings = UserSettings(
+                        iranDirectEnabled = true,
+                        bypassLanEnabled = true,
+                        fakeDnsEnabled = !forDelayTestOnly && fragmentEnabled,
+                        fragmentEnabled = fragmentEnabled,
+                        muxEnabled = !fragmentEnabled
+                    )
+                    val json = XrayConfigGenerator.generateConfigJson(
+                        node = node,
+                        settings = settings,
+                        hasGeoIp = hasGeo,
+                        hasGeoSite = hasGeo,
+                        forDelayTestOnly = forDelayTestOnly
+                    )
+                    val tmpFile = File.createTempFile("xray_test_${label}_", ".json")
+                    try {
+                        tmpFile.writeText(json)
+                        val pb = ProcessBuilder(xrayBin.absolutePath, "run", "-test", "-c", tmpFile.absolutePath)
+                        pb.redirectErrorStream(true)
+                        if (assetDir != null) {
+                            pb.environment()["XRAY_LOCATION_ASSET"] = assetDir.absolutePath
+                        }
+                        val proc = pb.start()
+                        val output = proc.inputStream.bufferedReader().readText()
+                        val exitCode = proc.waitFor()
+                        assertEquals(
+                            "xray run -test FAILED for $label (fragment=$fragmentEnabled, delayOnly=$forDelayTestOnly):\n$output\nJSON:\n$json",
+                            0,
+                            exitCode
+                        )
+                        validatedCount++
+                    } finally {
+                        tmpFile.delete()
+                    }
+                }
+            }
+        }
+        assertEquals(testCases.size * 4, validatedCount)
     }
 
     // =========================================================================

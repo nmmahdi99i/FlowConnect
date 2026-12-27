@@ -90,10 +90,9 @@ jobs:
           body: |
             ## FlowConnect ${{ steps.meta.outputs.tag }}
 
-            - **Zero-Deadlock VPN State Machine & Instant Disconnect:** Eliminated `coreMutex` deadlocks, added strict 12-second connect timeout, interruptible native JNI wrappers, and guaranteed instant Disconnect from any state (in-app, Quick Settings Tile, and Notification actions).
-            - **Reliable TUN FD & Xray-Core v26 Routing:** Duplicated TUN FD ownership (`dup().detachFd()`) for zero-drop hot-reloads, native `dns-out` port-53 interception, clean TCP/UDP routing rules, and fixed Fragment/WS schemas.
-            - **Rock-Solid Subscriptions & Exact Auto-Refresh Backoff:** Resilient URL/deep-link normalization (HTTP & HTTPS), instant Room persistence with live error & retry countdowns, physical-network Socket + DNS bypass outside dead VPN tunnels, and exact `10s -> 20s -> 40s -> 80s -> 160s -> 320s -> 5m cooldown -> reset` retry cycle.
-            - **Full Android 13/14/15 Stability Sweep:** Chained notification + VPN permission prompts, BackHandler navigation stack, localized Persian RTL & English UI, and Room v3 upgrade safety.
+            - **Xray-Core v26.12.22 Flat Outbound Schema Fix (Fixes All Protocols & Real Ping):** Migrated `XrayConfigGenerator` from the removed legacy nested `vnext`/`servers` format (removed in Xray PR #7505) to Xray v26.12's flat `settings` schema across VLESS, VMess, Trojan, and Shadowsocks, and pinned `AndroidLibXrayLite` to `v26.12.22`.
+            - **100% R8-Immune `org.json` Config Builder:** Rewrote Xray config generation directly on `org.json.JSONObject`/`JSONArray` with explicit ProGuard keep rules; removed deprecated `"allowInsecure": true`, normalized REALITY `pbk`/`sid`/`spx`/`fp`, stripped invalid `flow` on non-TCP/non-TLS transports, fixed `+` query decoding in `ConfigLinkParser`, and skipped dummy info nodes in Auto-Fastest.
+            - **Real Xray Binary Validation & Better Diagnostics:** Validated 40 generated configs (VLESS-TCP, VLESS-WS, VLESS-REALITY-TCP, VLESS-REALITY-XHTTP, SS-TCP SIP002 & Legacy, VMess, Trojan; Fragment OFF/ON; VPN & Ping) against Xray v26.12.22 (`xray run -test`, 100% pass). Added exact config-error logging in `RealDelayTester` and tap-to-expand + one-tap copy on the Home error banner.
 
             > **Powered By MMDQb** • Telegram: [@MMDQb](https://t.me/MMDQb)
           files: |

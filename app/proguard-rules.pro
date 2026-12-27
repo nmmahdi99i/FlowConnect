@@ -15,12 +15,16 @@
 -dontwarn tun2socks.**
 -dontwarn hev.**
 
-# Keep Room entities, DAOs, Converters, and data models
+# Keep Room entities, DAOs, Converters, Preferences, URI/Xray config models
 -keep class com.flowconnect.vpn.data.model.** { *; }
 -keep class com.flowconnect.vpn.data.local.entity.** { *; }
 -keep class com.flowconnect.vpn.data.local.dao.** { *; }
 -keep class com.flowconnect.vpn.data.local.Converters { *; }
+-keep class com.flowconnect.vpn.data.preferences.UserSettings { *; }
+-keep class com.flowconnect.vpn.updater.ParsedProxyUri { *; }
+-keep class com.flowconnect.vpn.vpn.XrayConfigGenerator { *; }
 -keep class * extends androidx.room.RoomDatabase { *; }
+-keep class org.json.** { *; }
 
 # Keep Gson reflection / TypeToken, OkHttp, and Coroutines
 -keepattributes Signature

@@ -220,7 +220,10 @@ class MainActivity : AppCompatActivity() {
                                     requestIgnoreBatteryOptimizations()
                                     viewModel.dismissBatteryPrompt()
                                 },
-                                onDismissBatteryPrompt = viewModel::dismissBatteryPrompt
+                                onDismissBatteryPrompt = viewModel::dismissBatteryPrompt,
+                                onCopyDiagnostic = {
+                                    viewModel.showMessage(getString(R.string.diag_copied))
+                                }
                             )
                         }
                     }

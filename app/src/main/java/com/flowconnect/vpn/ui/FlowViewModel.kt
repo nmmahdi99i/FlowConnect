@@ -27,6 +27,7 @@ import com.flowconnect.vpn.vpn.RealDelayTester
 import com.flowconnect.vpn.vpn.VpnController
 import com.flowconnect.vpn.vpn.VpnRuntimeState
 import com.flowconnect.vpn.vpn.VpnStatusSnapshot
+import com.flowconnect.vpn.vpn.XrayConfigGenerator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -321,7 +322,9 @@ class FlowViewModel(application: Application) : AndroidViewModel(application) {
             if (node == null) {
                 prefs.setActiveServer(-1L, autoBest = true)
                 if (vpnState.value.isTunnelActive) {
-                    val best = servers.value.firstOrNull { it.isHealthy } ?: servers.value.firstOrNull()
+                    val nonDummy = servers.value.filterNot { XrayConfigGenerator.isDummyInfoNode(it) }.ifEmpty { servers.value }
+                    val eligible = nonDummy.filter { XrayConfigGenerator.isUsableProxyNode(it) }.ifEmpty { nonDummy }
+                    val best = eligible.firstOrNull { it.isHealthy } ?: eligible.firstOrNull()
                     if (best != null) VpnController.switchServer(appContext, best.id)
                 }
             } else {

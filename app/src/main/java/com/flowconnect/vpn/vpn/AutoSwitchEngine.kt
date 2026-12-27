@@ -32,12 +32,15 @@ object AutoSwitchEngine {
             return SwitchDecision(false, null, "No servers available")
         }
 
+        val nonDummy = nodes.filterNot { XrayConfigGenerator.isDummyInfoNode(it) }.ifEmpty { nodes }
+        val eligible = nonDummy.filter { XrayConfigGenerator.isUsableProxyNode(it) }.ifEmpty { nonDummy }
+
         val currentNode = nodes.firstOrNull { it.id == currentNodeId }
-        val rankedHealthy = nodes
+        val rankedHealthy = eligible
             .filter { it.isHealthy }
             .sortedBy { it.latencyMs }
 
-        val bestCandidate = rankedHealthy.firstOrNull() ?: nodes.first()
+        val bestCandidate = rankedHealthy.firstOrNull() ?: eligible.first()
 
         // If current node disappeared (e.g. replaced after 04:30 subscription reset)
         if (currentNode == null) {
@@ -54,7 +57,7 @@ object AutoSwitchEngine {
 
         if (forceFailover) {
             val fallback = rankedHealthy.firstOrNull { it.id != currentNode.id }
-                ?: nodes.firstOrNull { it.id != currentNode.id }
+                ?: eligible.firstOrNull { it.id != currentNode.id }
                 ?: currentNode
             return SwitchDecision(
                 shouldSwitch = true,
@@ -104,7 +107,9 @@ object AutoSwitchEngine {
      */
     fun pickNextNode(nodes: List<ServerNodeEntity>, currentNodeId: Long): ServerNodeEntity? {
         if (nodes.isEmpty()) return null
-        val ordered = RealDelayTester.sortNodesByPing(nodes)
+        val nonDummy = nodes.filterNot { XrayConfigGenerator.isDummyInfoNode(it) }.ifEmpty { nodes }
+        val eligible = nonDummy.filter { XrayConfigGenerator.isUsableProxyNode(it) }.ifEmpty { nonDummy }
+        val ordered = RealDelayTester.sortNodesByPing(eligible)
         val currentIdx = ordered.indexOfFirst { it.id == currentNodeId }
         val nextIdx = if (currentIdx == -1) 0 else (currentIdx + 1) % ordered.size
         return ordered[nextIdx]

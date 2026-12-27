@@ -7,25 +7,17 @@ ASSETS_DIR="$ROOT_DIR/app/src/main/assets"
 
 mkdir -p "$LIBS_DIR" "$ASSETS_DIR"
 
-echo "==> [1/3] Fetching latest AndroidLibXrayLite (libv2ray.aar)..."
+LIBV2RAY_VERSION="${LIBV2RAY_VERSION:-v26.12.22}"
+
+echo "==> [1/3] Fetching pinned AndroidLibXrayLite ${LIBV2RAY_VERSION} (libv2ray.aar)..."
 if [ ! -f "$LIBS_DIR/libv2ray.aar" ]; then
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
-    AAR_JSON=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/2dust/AndroidLibXrayLite/releases/latest")
-  else
-    AAR_JSON=$(curl -fsSL "https://api.github.com/repos/2dust/AndroidLibXrayLite/releases/latest")
-  fi
-  AAR_URL=$(printf '%s\n' "$AAR_JSON" \
-    | grep -Eo '"browser_download_url":[[:space:]]*"[^"]*libv2ray\.aar"' \
-    | head -n 1 \
-    | sed -E 's/.*"([^"]+)"/\1/')
-
-  if [ -z "$AAR_URL" ]; then
-    echo "ERROR: Could not resolve libv2ray.aar download URL from 2dust/AndroidLibXrayLite" >&2
-    exit 1
-  fi
-
+  AAR_URL="https://github.com/2dust/AndroidLibXrayLite/releases/download/${LIBV2RAY_VERSION}/libv2ray.aar"
   echo "Downloading $AAR_URL ..."
-  curl -fSL --retry 3 -o "$LIBS_DIR/libv2ray.aar" "$AAR_URL"
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    curl -fSL --retry 3 -H "Authorization: Bearer $GITHUB_TOKEN" -o "$LIBS_DIR/libv2ray.aar" "$AAR_URL"
+  else
+    curl -fSL --retry 3 -o "$LIBS_DIR/libv2ray.aar" "$AAR_URL"
+  fi
 else
   echo "libv2ray.aar already exists, skipping."
 fi

@@ -1,5 +1,6 @@
 package com.flowconnect.vpn.ui.screens
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,15 +12,21 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BatteryAlert
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -30,10 +37,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -50,6 +63,7 @@ import com.flowconnect.vpn.ui.components.SubscriptionCard
 import com.flowconnect.vpn.ui.theme.LocalFlowColors
 import com.flowconnect.vpn.updater.AutoRefreshStatus
 import com.flowconnect.vpn.vpn.VpnStatusSnapshot
+import com.flowconnect.vpn.vpn.XrayConfigGenerator
 
 @Composable
 fun HomeScreen(
@@ -69,14 +83,19 @@ fun HomeScreen(
     onSwitchModeChange: (SwitchMode) -> Unit,
     onRequestBatteryExemption: () -> Unit,
     onDismissBatteryPrompt: () -> Unit,
+    onCopyDiagnostic: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val flowColors = LocalFlowColors.current
+    val clipboardManager = LocalClipboardManager.current
 
+    val nonDummyServers = remember(servers) {
+        servers.filterNot { XrayConfigGenerator.isDummyInfoNode(it) }.ifEmpty { servers }
+    }
     val displayedServer = vpnState.activeServer
         ?: servers.firstOrNull { it.id == settings.activeServerId }
-        ?: servers.firstOrNull { it.isHealthy }
-        ?: servers.firstOrNull()
+        ?: nonDummyServers.firstOrNull { it.isHealthy }
+        ?: nonDummyServers.firstOrNull()
 
     Column(
         modifier = modifier
@@ -140,6 +159,7 @@ fun HomeScreen(
 
         if (!diagMessage.isNullOrBlank()) {
             Spacer(modifier = Modifier.height(10.dp))
+            var isBannerExpanded by remember(diagMessage) { mutableStateOf(false) }
             val isError = vpnState.diagnosticStatus == DiagnosticStatus.CONNECTION_FAILED ||
                 vpnState.diagnosticStatus == DiagnosticStatus.NO_PHYSICAL_INTERNET
             val bannerColor = if (isError) MaterialTheme.colorScheme.error else flowColors.optimizing
@@ -147,26 +167,71 @@ fun HomeScreen(
                 shape = RoundedCornerShape(14.dp),
                 color = bannerColor.copy(alpha = 0.14f),
                 border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.4f)),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { isBannerExpanded = !isBannerExpanded }
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.WarningAmber,
-                        contentDescription = null,
-                        tint = bannerColor,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = diagMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = bannerColor,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(18.dp)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .then(
+                                    if (isBannerExpanded) {
+                                        Modifier
+                                            .heightIn(max = 220.dp)
+                                            .verticalScroll(rememberScrollState())
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                        ) {
+                            Text(
+                                text = diagMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = if (isBannerExpanded) Int.MAX_VALUE else 3,
+                                overflow = if (isBannerExpanded) TextOverflow.Clip else TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(diagMessage))
+                                onCopyDiagnostic(diagMessage)
+                            },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = stringResource(R.string.action_copy),
+                                tint = bannerColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Icon(
+                            imageVector = if (isBannerExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = bannerColor,
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .size(18.dp)
+                        )
+                    }
                 }
             }
         }

@@ -862,9 +862,12 @@ class FlowVpnService : VpnService() {
             nodes.firstOrNull { it.id == settings.activeServerId }?.let { return it }
         }
 
-        return nodes.filter { it.isHealthy }.minByOrNull { it.latencyMs }
-            ?: nodes.firstOrNull { it.latencyMs == ServerNodeEntity.LATENCY_UNTESTED }
-            ?: nodes.firstOrNull()
+        val nonDummy = nodes.filterNot { XrayConfigGenerator.isDummyInfoNode(it) }.ifEmpty { nodes }
+        val eligible = nonDummy.filter { XrayConfigGenerator.isUsableProxyNode(it) }.ifEmpty { nonDummy }
+
+        return eligible.filter { it.isHealthy }.minByOrNull { it.latencyMs }
+            ?: eligible.firstOrNull { it.latencyMs == ServerNodeEntity.LATENCY_UNTESTED }
+            ?: eligible.firstOrNull()
     }
 
     private fun syncSnapshotToRuntime(snap: VpnStatusSnapshot) {

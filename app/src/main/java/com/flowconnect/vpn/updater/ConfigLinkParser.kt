@@ -2,8 +2,7 @@ package com.flowconnect.vpn.updater
 
 import com.flowconnect.vpn.data.local.entity.ServerNodeEntity
 import com.flowconnect.vpn.data.model.ProtocolType
-import com.google.gson.JsonObject
-import com.google.gson.JsonParser
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 
@@ -128,11 +127,12 @@ object ConfigLinkParser {
                 if (pair.isBlank()) return@forEach
                 val eqIdx = pair.indexOf('=')
                 if (eqIdx > 0) {
-                    val key = decodePercent(pair.substring(0, eqIdx), plusAsSpace = true)
-                    val value = decodePercent(pair.substring(eqIdx + 1), plusAsSpace = true)
+                    // Use plusAsSpace = false so '+' in Base64 pbk, encryption, path, and spx is NEVER corrupted into space!
+                    val key = decodePercent(pair.substring(0, eqIdx), plusAsSpace = false)
+                    val value = decodePercent(pair.substring(eqIdx + 1), plusAsSpace = false)
                     queryParams[key] = value
                 } else {
-                    queryParams[decodePercent(pair, plusAsSpace = true)] = ""
+                    queryParams[decodePercent(pair, plusAsSpace = false)] = ""
                 }
             }
         }
@@ -186,17 +186,15 @@ object ConfigLinkParser {
         return runCatching {
             val encoded = rawUri.substringAfter("vmess://").substringBefore("#").trim()
             val jsonText = safeBase64Decode(encoded) ?: return null
-            val element = JsonParser.parseString(stripBom(jsonText))
-            if (!element.isJsonObject) return null
-            val obj = element.asJsonObject
+            val obj = JSONObject(stripBom(jsonText))
 
-            val host = obj.optString("add").trim()
-            val port = obj.optInt("port") ?: return null
+            val host = obj.optSafeString("add").trim()
+            val port = obj.optSafeInt("port") ?: return null
             if (host.isBlank() || port !in 1..65535) return null
 
-            val rawName = obj.optString("ps").trim()
-            val net = obj.optString("net").uppercase().ifBlank { "TCP" }
-            val tls = obj.optString("tls").uppercase()
+            val rawName = obj.optSafeString("ps").trim()
+            val net = obj.optSafeString("net").uppercase().ifBlank { "TCP" }
+            val tls = obj.optSafeString("tls").uppercase()
 
             val tagParts = buildList {
                 add("VMESS")
@@ -295,7 +293,7 @@ object ConfigLinkParser {
      * Pure-Kotlin RFC-4648 Base64 decoder supporting standard, URL-safe, unpadded,
      * and whitespace-containing Base64 strings. Compatible with API 24+ and pure JVM unit tests.
      */
-    fun safeBase64Decode(input: String): String? {
+    fun safeBase64DecodeBytes(input: String): ByteArray? {
         val cleaned = buildString(input.length) {
             for (ch in input) {
                 when (ch) {
@@ -331,20 +329,27 @@ object ConfigLinkParser {
         }
 
         val bytes = out.toByteArray()
-        if (bytes.isEmpty()) return null
+        return if (bytes.isEmpty()) null else bytes
+    }
+
+    fun safeBase64Decode(input: String): String? {
+        val bytes = safeBase64DecodeBytes(input) ?: return null
         return String(bytes, Charsets.UTF_8)
     }
 
-    internal fun JsonObject.optString(key: String): String {
-        val el = get(key) ?: return ""
-        return if (el.isJsonPrimitive) runCatching { el.asString }.getOrDefault("") else ""
+    private fun JSONObject.optSafeString(key: String): String {
+        if (!has(key) || isNull(key)) return ""
+        return runCatching { opt(key)?.toString().orEmpty() }.getOrDefault("")
     }
 
-    internal fun JsonObject.optInt(key: String): Int? {
-        val el = get(key) ?: return null
-        if (!el.isJsonPrimitive) return null
+    private fun JSONObject.optSafeInt(key: String): Int? {
+        if (!has(key) || isNull(key)) return null
         return runCatching {
-            if (el.asJsonPrimitive.isNumber) el.asInt else el.asString.trim().toIntOrNull()
+            val raw = opt(key) ?: return@runCatching null
+            when (raw) {
+                is Number -> raw.toInt()
+                else -> raw.toString().trim().toIntOrNull()
+            }
         }.getOrNull()
     }
 }

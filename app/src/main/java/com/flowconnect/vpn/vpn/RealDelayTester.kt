@@ -101,6 +101,18 @@ class RealDelayTester(private val context: Context) {
         node: ServerNodeEntity,
         settings: UserSettings
     ): Int = withContext(Dispatchers.IO) {
+        if (XrayConfigGenerator.isDummyInfoNode(node)) {
+            LogBus.info("DelayTest", "[${node.name}] Skipped dummy/info node (${node.address}:${node.port})")
+            return@withContext ServerNodeEntity.LATENCY_TIMEOUT
+        }
+
+        // Guarantee Libv2ray.initCoreEnv(...) is initialized even for direct single-node probes
+        runCatching { XrayCoreController.ensureCoreEnvInitialized(context) }
+            .onFailure { e ->
+                LogBus.error("DelayTest", "[${node.name}] Core env init failed: ${e.javaClass.simpleName}: ${e.message}")
+                return@withContext ServerNodeEntity.LATENCY_TIMEOUT
+            }
+
         val json = runCatching {
             XrayConfigGenerator.generate(
                 context = context,
@@ -109,7 +121,7 @@ class RealDelayTester(private val context: Context) {
                 forDelayTestOnly = true
             )
         }.getOrElse { e ->
-            LogBus.error("DelayTest", "[${node.name}] Invalid config JSON: ${e.message}")
+            LogBus.error("DelayTest", "[${node.name}] Invalid config JSON: ${e.javaClass.simpleName}: ${e.message}")
             return@withContext ServerNodeEntity.LATENCY_TIMEOUT
         }
 
@@ -128,6 +140,10 @@ class RealDelayTester(private val context: Context) {
             }
             if (result != null && result > 0) {
                 return@withContext result
+            }
+            if (result == XrayCoreController.DELAY_RESULT_CONFIG_ERROR) {
+                // Config error already logged verbatim to Pro Logs — do not misreport as Timeout or retry fallback URL
+                return@withContext ServerNodeEntity.LATENCY_TIMEOUT
             }
             if (result == null) {
                 LogBus.error("DelayTest", "[${node.name}] Probe timed out after ${timeoutMs}ms ($url)")
